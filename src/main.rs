@@ -1,0 +1,870 @@
+mod auth;
+mod bridge;
+mod crypto;
+mod db;
+mod ir;
+mod runtime;
+
+use clap::{Parser, Subcommand};
+use std::fs;
+use std::io::{self, IsTerminal, Read};
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(name = "ailanm", version = "0.1.0", about = "AILanm — AI-Only Web Language & Cryptographic Engine")]
+struct Cli {
+    /// Emit machine-readable JSON output (ideal for AI agents and CI)
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum Commands {
+    /// Generate a fresh 256-bit Master Token and X25519 Vault Keypair (shown once, never saved to disk)
+    Init,
+    /// Generate an X25519 Asymmetric Seal Keypair (`ailanm_spk_` / `ailanm_ssk_`) for blind AI sealing
+    SealKeypair,
+    /// Print the AI-Only ◈IR1 Opcode Dictionary & Specification for AI agents
+    Spec,
+    /// Encode a UTF-8 string into hex:, b64:, or bin: literal for ◈IR1 authoring
+    Encode {
+        /// Output format: auto (hex <=32B else b64), hex, b64, or bin
+        #[arg(long, default_value = "hex")]
+        format: String,
+        /// Batch-encode a JSON array or JSON object of strings from stdin/arg into a JSON map of safe literals
+        #[arg(long, default_value_t = false)]
+        batch: bool,
+        /// Input string or JSON (omit to read from stdin)
+        text: Option<String>,
+    },
+    /// Validate a ◈IR1 source file/stdin without sealing
+    Check {
+        /// Input ◈IR1 file (omit or '-' to read from stdin)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+    },
+    /// Dry-run test all GET routes of a ◈IR1 source against an in-memory DB
+    Test {
+        /// Input ◈IR1 file (omit or '-' to read from stdin)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+    },
+    /// Compile ◈IR1 with per-build shuffled opcodes and seal into ◈AIW1 (Master Token) or ◈AIW2 (Asymmetric Seal PK)
+    Seal {
+        /// Input ◈IR1 file (omit or '-' to read from stdin)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Output .aiw file
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Read Master Token from first line of stdin (for automated agent pipes)
+        #[arg(long, conflicts_with_all = ["token_file", "token_env", "seal_pk"])]
+        token_stdin: bool,
+        /// Read Master Token from a file (e.g. systemd CredentialsDirectory or 0400 file)
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env", "seal_pk"])]
+        token_file: Option<PathBuf>,
+        /// Read Master Token from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file", "seal_pk"])]
+        token_env: Option<String>,
+        /// Blind-seal into ◈AIW2 using only the Seal Public Key (`ailanm_spk_...`) — no secret needed
+        #[arg(long)]
+        seal_pk: Option<String>,
+    },
+    /// Unseal a .aiw file with the 256-bit Master Token
+    Unseal {
+        /// Input .aiw file
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Read Master Token / Seal SK from stdin
+        #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+        token_stdin: bool,
+        /// Read Master Token / Seal SK from a file (e.g. systemd CredentialsDirectory or root-only 0400 file)
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+        token_file: Option<PathBuf>,
+        /// Read Master Token / Seal SK from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
+        token_env: Option<String>,
+        /// Output clean reconstructed ◈IR1 source instead of internal ShuffledBuild JSON
+        #[arg(long, default_value_t = false)]
+        ir1: bool,
+    },
+    /// Rotate the Master Token (◈AIW1) or Seal Keypair (◈AIW2) and optionally re-wrap DB session key
+    Rekey {
+        /// Input .aiw file
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Output .aiw file (can be same as input)
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Optional SQLite DB path to re-wrap persistent session_key_v1 seamlessly
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional PostgreSQL DSN to re-wrap persistent session_key_v1 seamlessly
+        #[arg(long)]
+        pg: Option<String>,
+        /// Blind-rekey into ◈AIW2 using an existing Seal Public Key (`ailanm_spk_...`) without seeing any new secret
+        #[arg(long)]
+        seal_pk: Option<String>,
+        /// Read OLD Master Token / Seal SK from stdin
+        #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+        token_stdin: bool,
+        /// Read OLD Master Token / Seal SK from a file
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+        token_file: Option<PathBuf>,
+        /// Read OLD Master Token / Seal SK from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
+        token_env: Option<String>,
+    },
+    /// Seal a data string using only the Vault Public Key (for VPS use)
+    VaultSeal {
+        #[arg(long)]
+        pk: String,
+        #[arg(short, long)]
+        data: String,
+    },
+    /// Open a ◈VAULT1 record offline using the owner's Vault Private Key
+    VaultOpen {
+        #[arg(short, long)]
+        data: String,
+        /// Read Vault Private Key (`ailanm_sk_...`) from stdin
+        #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+        token_stdin: bool,
+        /// Read Vault Private Key (`ailanm_sk_...`) from a file
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+        token_file: Option<PathBuf>,
+        /// Read Vault Private Key (`ailanm_sk_...`) from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
+        token_env: Option<String>,
+    },
+    /// Re-encrypt all ◈VAULT1 fields in a live DB from old Vault SK to a new Vault PK (zero downtime)
+    RekeyVault {
+        /// SQLite database file path
+        #[arg(long, default_value = "ailanm_data.db")]
+        db: PathBuf,
+        /// Optional PostgreSQL DSN (overrides --db)
+        #[arg(long)]
+        pg: Option<String>,
+        /// New Vault Public Key (`ailanm_pk_...`)
+        #[arg(long)]
+        new_pk: String,
+        /// Read OLD Vault Private Key (`ailanm_sk_...`) from stdin
+        #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+        token_stdin: bool,
+        /// Read OLD Vault Private Key (`ailanm_sk_...`) from a file
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+        token_file: Option<PathBuf>,
+        /// Read OLD Vault Private Key (`ailanm_sk_...`) from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
+        token_env: Option<String>,
+    },
+    /// Unseal a .aiw file into RAM (zeroizing the Master Token immediately) and start the web server
+    Serve {
+        /// Sealed .aiw application file
+        input: PathBuf,
+        /// Bind address (e.g. 127.0.0.1:8080 or 0.0.0.0:8080)
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: String,
+        /// SQLite database file path
+        #[arg(long, default_value = "ailanm_data.db")]
+        db: PathBuf,
+        /// Optional PostgreSQL connection string (overrides --db for multi-node corporate scaling)
+        #[arg(long)]
+        pg: Option<String>,
+        /// Optional JSON file mapping bridge names to commands (for Python/Node/WASM interop)
+        #[arg(long)]
+        bridges: Option<PathBuf>,
+        /// Optional static media/assets directory (served at /assets/ with Range streaming)
+        #[arg(long)]
+        assets: Option<PathBuf>,
+        /// Optional uploads directory for multipart file uploads (served at /uploads/)
+        #[arg(long)]
+        uploads: Option<PathBuf>,
+        /// Rate limit for GET requests per IP per minute (0 = unlimited)
+        #[arg(long, default_value_t = 180)]
+        rate_get: usize,
+        /// Rate limit for POST/PUT/DELETE/PATCH requests per IP per minute (0 = unlimited)
+        #[arg(long, default_value_t = 30)]
+        rate_post: usize,
+        /// Max request/upload body size in MB
+        #[arg(long, default_value_t = 10)]
+        max_body_mb: usize,
+        /// Session cookie lifetime in seconds (default 7 days)
+        #[arg(long, default_value_t = 604800)]
+        session_ttl: i64,
+        /// Optional extra CSP allowed origins (e.g. "https://fonts.googleapis.com https://js.stripe.com")
+        #[arg(long, default_value = "")]
+        csp_allow: String,
+        /// Optional CORS Access-Control-Allow-Origin header (empty = strict same-origin)
+        #[arg(long, default_value = "")]
+        cors_origin: String,
+        /// Read Master Token / Seal SK from stdin
+        #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+        token_stdin: bool,
+        /// Read Master Token / Seal SK from a file (e.g. systemd CredentialsDirectory or root-only 0400 file)
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+        token_file: Option<PathBuf>,
+        /// Read Master Token / Seal SK from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
+        token_env: Option<String>,
+        /// Trust X-Real-IP / X-Forwarded-For / X-Forwarded-Proto from non-loopback proxies
+        #[arg(long, default_value_t = false)]
+        trust_proxy: bool,
+        /// Allow outbound ⌘71 HTTP fetches to private, loopback, or link-local IPs
+        #[arg(long, default_value_t = false)]
+        allow_private_fetch: bool,
+        /// Use ephemeral RAM-only session key (logs out users on restart; default is DB-wrapped persistent key)
+        #[arg(long, default_value_t = false)]
+        ephemeral_sessions: bool,
+        /// PID file for zero-downtime handover (default: <input>.pid; auto-replaces previous instance via SIGTERM)
+        #[arg(long, conflicts_with = "no_pid_file")]
+        pid_file: Option<PathBuf>,
+        /// Disable automatic PID file handover (use when running multiple instances of the same .aiw)
+        #[arg(long, default_value_t = false, conflicts_with = "pid_file")]
+        no_pid_file: bool,
+        /// Disable SO_REUSEPORT socket binding on Unix (SO_REUSEPORT is ON by default for zero-downtime restarts)
+        #[arg(long, default_value_t = false)]
+        no_reuse_port: bool,
+        /// Deprecated alias (SO_REUSEPORT is already ON by default)
+        #[arg(long, hide = true, default_value_t = false)]
+        reuse_port: bool,
+    },
+}
+
+fn read_secret_from_flags(
+    token_stdin: bool,
+    token_file: &Option<PathBuf>,
+    token_env: &Option<String>,
+    prompt: &str,
+) -> Result<Zeroizing<String>, String> {
+    if let Some(ref tf) = token_file {
+        let s = Zeroizing::new(
+            fs::read_to_string(tf)
+                .map_err(|e| format!("[ERROR] Failed to read --token-file: {}", e))?,
+        );
+        Ok(Zeroizing::new(s.trim().to_string()))
+    } else if let Some(ref env_var) = token_env {
+        let s = Zeroizing::new(
+            std::env::var(env_var)
+                .map_err(|_| format!("[ERROR] Env var '{}' not set", env_var))?,
+        );
+        Ok(Zeroizing::new(s.trim().to_string()))
+    } else if token_stdin {
+        let mut s = Zeroizing::new(String::new());
+        io::stdin()
+            .read_line(&mut s)
+            .map_err(|e| format!("[ERROR] Failed to read token from stdin: {}", e))?;
+        Ok(Zeroizing::new(s.trim().to_string()))
+    } else {
+        read_secret(prompt).map_err(|e| format!("[ERROR] Failed to read token: {}", e))
+    }
+}
+
+fn read_secret(prompt: &str) -> io::Result<Zeroizing<String>> {
+    if io::stdin().is_terminal() {
+        let s = rpassword::prompt_password(prompt)?;
+        Ok(Zeroizing::new(s))
+    } else {
+        let mut buf = Zeroizing::new(String::new());
+        io::stdin().read_line(&mut buf)?;
+        Ok(Zeroizing::new(buf.trim().to_string()))
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    let json_out = cli.json;
+
+    match cli.command {
+        Commands::Init => {
+            let tok = crypto::generate_master_token();
+            let (pk, sk) = crypto::generate_vault_keypair();
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "master_token": *tok,
+                        "vault_pk": pk,
+                        "vault_sk": *sk,
+                    })
+                );
+            } else {
+                println!("=== AILanm Cryptographic Identity (SAVE OFFLINE — SHOWN ONCE) ===");
+                println!("Master Token (256-bit, for sealing/booting): {}", *tok);
+                println!("Vault Public Key (safe for VPS/code):        {}", pk);
+                println!("Vault Private Key (KEEP OFFLINE ONLY):       {}", *sk);
+                println!("=================================================================");
+            }
+        }
+        Commands::SealKeypair => {
+            let (spk, ssk) = crypto::generate_seal_keypair();
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "seal_pk": spk,
+                        "seal_sk": *ssk,
+                    })
+                );
+            } else {
+                println!("=== AILanm Asymmetric Blind-Seal Keypair (◈AIW2) ===");
+                println!("Seal Public Key (safe for AI agents):  {}", spk);
+                println!("Seal Private Key (KEEP OFFLINE/BOOT):  {}", *ssk);
+                println!("====================================================");
+            }
+        }
+        Commands::Spec => {
+            println!("{}", ir::print_ai_spec());
+        }
+        Commands::Encode { format, batch, text } => {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+            let s = match text {
+                Some(t) => t,
+                None => {
+                    let mut buf = String::new();
+                    io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
+                    buf
+                }
+            };
+            let fmt_lower = format.to_ascii_lowercase();
+            let encode_one = |val: &str| -> Result<String, String> {
+                match fmt_lower.as_str() {
+                    "auto" => Ok(ir::encode_ir_lit(val)),
+                    "hex" => Ok(format!("hex:{}", hex::encode(val.as_bytes()))),
+                    "b64" => Ok(format!("b64:{}", B64.encode(val.as_bytes()))),
+                    "bin" => {
+                        let bits: String = val.as_bytes().iter().map(|b| format!("{:08b}", b)).collect();
+                        Ok(format!("bin:{}", bits))
+                    }
+                    other => Err(format!("[ERROR] Unknown format '{}' (use auto, hex, b64, or bin)", other)),
+                }
+            };
+            if batch {
+                let parsed: serde_json::Value = serde_json::from_str(&s)
+                    .map_err(|e| format!("[ERROR] --batch requires JSON array or object: {}", e))?;
+                let mut out = serde_json::Map::new();
+                match parsed {
+                    serde_json::Value::Array(arr) => {
+                        for item in arr {
+                            let v_str = item.as_str().ok_or("[ERROR] --batch array items must be strings")?;
+                            out.insert(v_str.to_string(), serde_json::Value::String(encode_one(v_str)?));
+                        }
+                    }
+                    serde_json::Value::Object(map) => {
+                        for (k, item) in map {
+                            let v_str = item.as_str().ok_or("[ERROR] --batch object values must be strings")?;
+                            out.insert(k, serde_json::Value::String(encode_one(v_str)?));
+                        }
+                    }
+                    _ => return Err("[ERROR] --batch requires JSON array or object".into()),
+                }
+                println!("{}", serde_json::Value::Object(out));
+            } else {
+                println!("{}", encode_one(&s)?);
+            }
+        }
+        Commands::Check { input } => {
+            let mut raw = String::new();
+            match input {
+                Some(p) if p.to_str() != Some("-") => {
+                    raw = fs::read_to_string(p)
+                        .map_err(|e| format!("[ERROR] Failed to read input file: {}", e))?;
+                }
+                _ => {
+                    io::stdin()
+                        .read_to_string(&mut raw)
+                        .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
+                }
+            }
+            let app = ir::parse_ir1(&raw).map_err(|e| format!("[{}]", e))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "app": app.name,
+                        "routes": app.routes.len(),
+                        "xss": app.xss_escape,
+                        "csrf": app.csrf,
+                    })
+                );
+            } else {
+                println!(
+                    "[OK] Valid ◈IR1: app='{}', routes={}, xss={}, csrf={}",
+                    app.name,
+                    app.routes.len(),
+                    app.xss_escape,
+                    app.csrf
+                );
+            }
+        }
+        Commands::Test { input } => {
+            let mut raw = String::new();
+            match input {
+                Some(p) if p.to_str() != Some("-") => {
+                    raw = fs::read_to_string(p)
+                        .map_err(|e| format!("[ERROR] Failed to read input file: {}", e))?;
+                }
+                _ => {
+                    io::stdin()
+                        .read_to_string(&mut raw)
+                        .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
+                }
+            }
+            let app = ir::parse_ir1(&raw).map_err(|e| format!("[PARSE ERROR] {}", e))?;
+            if !app.xss_escape || !app.csrf {
+                eprintln!("[WARN] Security flags relaxed: xss={}, csrf={}", app.xss_escape, app.csrf);
+            }
+            let res = runtime::dry_run_test(app).map_err(|e| format!("[FAIL] {}", e))?;
+            if json_out {
+                let items: Vec<_> = res
+                    .iter()
+                    .map(|(m, p, st)| serde_json::json!({"method": m, "path": p, "status": st}))
+                    .collect();
+                println!("{}", serde_json::json!({"ok": true, "routes": items}));
+            } else {
+                for (m, p, st) in &res {
+                    println!("[PASS] {} {} -> HTTP {}", m, p, st);
+                }
+                println!("[OK] All {} GET routes passed dry-run test.", res.len());
+            }
+        }
+        Commands::Seal {
+            input,
+            output,
+            token_stdin,
+            token_file,
+            token_env,
+            seal_pk,
+        } => {
+            if let Some(spk) = seal_pk {
+                let mut src = Vec::new();
+                match input {
+                    Some(p) if p.to_str() != Some("-") => {
+                        src = fs::read(p).map_err(|e| format!("[ERROR] Failed to read input file: {}", e))?;
+                    }
+                    _ => {
+                        io::stdin().read_to_end(&mut src).map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
+                    }
+                }
+                let src_str = std::str::from_utf8(&src)
+                    .map_err(|e| format!("[COMPILE ERROR] Input is not valid UTF-8: {}", e))?;
+                let app = ir::parse_ir1(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+                let compiled = Zeroizing::new(
+                    ir::compile_shuffled(app).map_err(|e| format!("[COMPILE ERROR] {}", e))?,
+                );
+                let sealed = crypto::seal_aiw_asymmetric(&compiled, &spk)
+                    .map_err(|e| format!("[ERROR] {}", e))?;
+                fs::write(&output, sealed).map_err(|e| format!("[ERROR] Failed to write .aiw output: {}", e))?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": true, "mode": "AIW2", "output": output.display().to_string()})
+                    );
+                } else {
+                    println!("[OK] Blind-sealed (◈AIW2) to {}", output.display());
+                }
+                return Ok(());
+            }
+            let mut token = Zeroizing::new(String::new());
+            let mut src = Zeroizing::new(Vec::new());
+
+            if token_stdin {
+                let mut stdin_str = Zeroizing::new(String::new());
+                io::stdin().read_to_string(&mut stdin_str).map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
+                let mut lines = stdin_str.splitn(2, '\n');
+                *token = lines.next().unwrap_or("").trim().to_string();
+                match input {
+                    Some(p) if p.to_str() != Some("-") => {
+                        *src = fs::read(p).map_err(|e| format!("[ERROR] Failed to read input file: {}", e))?;
+                    }
+                    _ => {
+                        *src = lines.next().unwrap_or("").as_bytes().to_vec();
+                    }
+                }
+            } else {
+                token = read_secret_from_flags(
+                    false,
+                    &token_file,
+                    &token_env,
+                    "Enter 256-bit Master Token: ",
+                )?;
+                match input {
+                    Some(p) if p.to_str() != Some("-") => {
+                        *src = fs::read(p).map_err(|e| format!("[ERROR] Failed to read input file: {}", e))?;
+                    }
+                    _ => {
+                        io::stdin().read_to_end(&mut src).map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
+                    }
+                }
+            }
+
+            let src_str = std::str::from_utf8(&src)
+                .map_err(|e| format!("[COMPILE ERROR] Input is not valid UTF-8: {}", e))?;
+            let app = ir::parse_ir1(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+            let compiled = Zeroizing::new(
+                ir::compile_shuffled(app).map_err(|e| format!("[COMPILE ERROR] {}", e))?,
+            );
+
+            let sealed = crypto::seal_aiw(&compiled, &token).map_err(|e| format!("[ERROR] {}", e))?;
+            fs::write(&output, sealed).map_err(|e| format!("[ERROR] Failed to write .aiw output: {}", e))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": true, "mode": "AIW1", "output": output.display().to_string()})
+                );
+            } else {
+                println!("[OK] Sealed to {} (token zeroized from RAM)", output.display());
+            }
+        }
+        Commands::Unseal {
+            input,
+            token_stdin,
+            token_file,
+            token_env,
+            ir1,
+        } => {
+            let token = read_secret_from_flags(
+                token_stdin,
+                &token_file,
+                &token_env,
+                "Enter 256-bit Master Token (or Seal SK): ",
+            )?;
+
+            let aiw = fs::read_to_string(&input)
+                .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+            let pt = crypto::unseal_aiw_auto(&aiw, &token)
+                .map_err(|e| format!("[ERROR] {}", e))?;
+            if ir1 {
+                let build: ir::ShuffledBuild = serde_json::from_slice(&pt)
+                    .map_err(|e| format!("[ERROR] Corrupt ShuffledBuild inside .aiw: {}", e))?;
+                let app = ir::unshuffle_build(build)
+                    .map_err(|e| format!("[ERROR] Corrupt opcode_map inside .aiw: {}", e))?;
+                let ir_txt = ir::program_to_ir1(&app)
+                    .map_err(|e| format!("[ERROR] {}", e))?;
+                if json_out {
+                    println!("{}", serde_json::json!({"ok": true, "ir1": ir_txt}));
+                } else {
+                    println!("{}", ir_txt);
+                }
+            } else if json_out {
+                let text = String::from_utf8_lossy(&pt);
+                let parsed = serde_json::from_str::<serde_json::Value>(&text)
+                    .unwrap_or_else(|_| serde_json::Value::String(text.into_owned()));
+                println!("{}", serde_json::json!({"ok": true, "build": parsed}));
+            } else {
+                println!("{}", String::from_utf8_lossy(&pt));
+            }
+        }
+        Commands::Rekey {
+            input,
+            output,
+            db,
+            pg,
+            seal_pk,
+            token_stdin,
+            token_file,
+            token_env,
+        } => {
+            if seal_pk.is_some() && (db.is_some() || pg.is_some()) {
+                return Err("[ERROR] --seal-pk blind rekey cannot re-wrap DB session_key_v1 (no new SK available); run without --db/--pg".into());
+            }
+            let old_tok = read_secret_from_flags(
+                token_stdin,
+                &token_file,
+                &token_env,
+                "Enter OLD Master Token (or Seal SK): ",
+            )?;
+            let aiw = fs::read_to_string(&input)
+                .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+            let pt = crypto::unseal_aiw_auto(&aiw, &old_tok)
+                .map_err(|e| format!("[ERROR] {}", e))?;
+            let old_wrap = crypto::derive_session_wrap_key(&old_tok)
+                .map_err(|e| format!("[ERROR] Invalid old key: {}", e))?;
+            drop(old_tok);
+
+            let is_asym = aiw
+                .trim_start_matches('\u{feff}')
+                .trim_start()
+                .starts_with(crypto::AIW2_MAGIC)
+                || seal_pk.is_some();
+            let (sealed, new_wrap_opt, new_pub_opt, new_sec_opt) = if let Some(ref spk) = seal_pk {
+                let s = crypto::seal_aiw_asymmetric(&pt, spk)
+                    .map_err(|e| format!("[ERROR] {}", e))?;
+                (s, None, Some(spk.clone()), None)
+            } else if is_asym {
+                let (new_spk, new_ssk) = crypto::generate_seal_keypair();
+                let nw = crypto::derive_session_wrap_key(&new_ssk)
+                    .map_err(|e| format!("[ERROR] Invalid new ssk: {}", e))?;
+                let s = crypto::seal_aiw_asymmetric(&pt, &new_spk)
+                    .map_err(|e| format!("[ERROR] {}", e))?;
+                (s, Some(nw), Some(new_spk), Some(new_ssk))
+            } else {
+                let new_tok = crypto::generate_master_token();
+                let nw = crypto::derive_session_wrap_key(&new_tok)
+                    .map_err(|e| format!("[ERROR] Invalid new tok: {}", e))?;
+                let s = crypto::seal_aiw(&pt, &new_tok)
+                    .map_err(|e| format!("[ERROR] {}", e))?;
+                (s, Some(nw), None, Some(new_tok))
+            };
+
+            let tmp_out = output.with_extension("aiw.tmp");
+            fs::write(&tmp_out, sealed)
+                .map_err(|e| format!("[ERROR] Failed to write temp .aiw: {}", e))?;
+
+            let mut rewrapped_pg = false;
+            let mut rewrapped_db = false;
+            if let Some(ref new_wrap) = new_wrap_opt {
+                if let Some(ref dsn) = pg {
+                    let database = db::Database::open_postgres(dsn)
+                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to connect PostgreSQL: {}", e) })?;
+                    if auth::AuthEngine::rewrap_persistent_key(&database, &old_wrap, new_wrap)
+                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to re-wrap DB session key: {}", e) })?
+                    {
+                        rewrapped_pg = true;
+                        if !json_out {
+                            println!("[OK] Re-wrapped persistent session_key_v1 in PostgreSQL.");
+                        }
+                    }
+                }
+                if let Some(ref db_path) = db {
+                    let database = db::Database::open(db_path)
+                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to open SQLite DB: {}", e) })?;
+                    if auth::AuthEngine::rewrap_persistent_key(&database, &old_wrap, new_wrap)
+                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to re-wrap DB session key: {}", e) })?
+                    {
+                        rewrapped_db = true;
+                        if !json_out {
+                            println!("[OK] Re-wrapped persistent session_key_v1 in {}.", db_path.display());
+                        }
+                    }
+                }
+            }
+            fs::rename(&tmp_out, &output).map_err(|e| {
+                format!(
+                    "[ERROR] Failed to rename {} -> {} (temp file preserved at {}): {}",
+                    tmp_out.display(),
+                    output.display(),
+                    tmp_out.display(),
+                    e
+                )
+            })?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "mode": if is_asym { "AIW2" } else { "AIW1" },
+                        "output": output.display().to_string(),
+                        "seal_pk": new_pub_opt,
+                        "new_secret": new_sec_opt.as_deref().map(|s| s.as_str()),
+                        "rewrapped_pg": rewrapped_pg,
+                        "rewrapped_db": rewrapped_db,
+                    })
+                );
+            } else {
+                println!("[OK] Rekeyed {} -> {}", input.display(), output.display());
+                if let Some(spk) = new_pub_opt {
+                    println!("NEW Seal Public Key (safe for AI agents):       {}", spk);
+                }
+                if let Some(new_sec) = new_sec_opt {
+                    if is_asym {
+                        println!("NEW Seal Private Key (SAVE OFFLINE — SHOWN ONCE): {}", *new_sec);
+                    } else {
+                        println!("NEW Master Token (SAVE OFFLINE — SHOWN ONCE): {}", *new_sec);
+                    }
+                }
+            }
+        }
+        Commands::VaultSeal { pk, data } => {
+            let out = crypto::vault_seal(&pk, data.as_bytes())
+                .map_err(|e| format!("[ERROR] {}", e))?;
+            if json_out {
+                println!("{}", serde_json::json!({"ok": true, "vault": out}));
+            } else {
+                println!("{}", out);
+            }
+        }
+        Commands::VaultOpen {
+            data,
+            token_stdin,
+            token_file,
+            token_env,
+        } => {
+            let sk = read_secret_from_flags(
+                token_stdin,
+                &token_file,
+                &token_env,
+                "Enter Vault Private Key (ailanm_sk_...): ",
+            )?;
+            let pt = crypto::vault_open(&sk, &data)
+                .map_err(|e| format!("[ERROR] {}", e))?;
+            let text = std::str::from_utf8(&pt)
+                .map_err(|_| "[ERROR] Decrypted ◈VAULT1 payload is not valid UTF-8".to_string())?;
+            if json_out {
+                println!("{}", serde_json::json!({"ok": true, "data": text}));
+            } else {
+                println!("{}", text);
+            }
+        }
+        Commands::RekeyVault {
+            db,
+            pg,
+            new_pk,
+            token_stdin,
+            token_file,
+            token_env,
+        } => {
+            let old_sk = read_secret_from_flags(
+                token_stdin,
+                &token_file,
+                &token_env,
+                "Enter OLD Vault Private Key (ailanm_sk_...): ",
+            )?;
+            let database = match pg {
+                Some(ref dsn) => db::Database::open_postgres(dsn)
+                    .map_err(|e| format!("[ERROR] Failed to connect PostgreSQL: {}", e))?,
+                None => db::Database::open(&db)
+                    .map_err(|e| format!("[ERROR] Failed to open SQLite DB: {}", e))?,
+            };
+            let (rows, fields) = database
+                .rekey_vault_records(&old_sk, &new_pk)
+                .map_err(|e| format!("[ERROR] {}", e))?;
+            drop(old_sk);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": true, "rows_updated": rows, "fields_rekeyed": fields})
+                );
+            } else {
+                println!("[OK] Rekeyed {} ◈VAULT1 field(s) across {} DB row(s) (old SK zeroized).", fields, rows);
+            }
+        }
+        Commands::Serve {
+            input,
+            addr,
+            db,
+            pg,
+            bridges,
+            assets,
+            uploads,
+            rate_get,
+            rate_post,
+            max_body_mb,
+            session_ttl,
+            csp_allow,
+            cors_origin,
+            token_stdin,
+            token_file,
+            token_env,
+            trust_proxy,
+            allow_private_fetch,
+            ephemeral_sessions,
+            pid_file,
+            no_pid_file,
+            no_reuse_port,
+            reuse_port: _reuse_port,
+        } => {
+            if session_ttl <= 0 {
+                return Err("[ERROR] --session-ttl must be > 0".into());
+            }
+            if max_body_mb == 0 {
+                return Err("[ERROR] --max-body-mb must be > 0".into());
+            }
+            let aiw = fs::read_to_string(&input)
+                .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+            let (unsealed, wrap_key) = {
+                let token = read_secret_from_flags(
+                    token_stdin,
+                    &token_file,
+                    &token_env,
+                    "Enter 256-bit Master Token (or Seal SK): ",
+                )?;
+                let u = crypto::unseal_aiw_auto(&aiw, &token)
+                    .map_err(|e| format!("[ERROR] {}", e))?;
+                let wk = if ephemeral_sessions {
+                    None
+                } else {
+                    Some(
+                        crypto::derive_session_wrap_key(&token)
+                            .map_err(|e| format!("[ERROR] Invalid key for session wrap: {}", e))?,
+                    )
+                };
+                (u, wk)
+                // `token` is zeroized and dropped right here before server starts!
+            };
+            println!("[OK] Unsealed {} into RAM. Secret key zeroized (0x00).", input.display());
+
+            let build: ir::ShuffledBuild = serde_json::from_slice(&unsealed)
+                .map_err(|e| format!("[ERROR] Corrupt ShuffledBuild inside .aiw: {}", e))?;
+            drop(unsealed);
+            let app = ir::unshuffle_build(build)
+                .map_err(|e| format!("[ERROR] Corrupt opcode_map inside .aiw: {}", e))?;
+
+            let database = match pg {
+                Some(ref dsn) => db::Database::open_postgres(dsn)
+                    .map_err(|e| format!("[ERROR] Failed to connect PostgreSQL: {}", e))?,
+                None => db::Database::open(&db)
+                    .map_err(|e| format!("[ERROR] Failed to open SQLite DB: {}", e))?,
+            };
+            let auth_engine = if ephemeral_sessions {
+                auth::AuthEngine::new_ephemeral()
+            } else {
+                let wk = wrap_key.as_ref().ok_or("[ERROR] Missing session wrap key")?;
+                auth::AuthEngine::new_persistent(wk, database.clone())
+                    .map_err(|e| format!("[ERROR] Failed to initialize persistent session key: {}", e))?
+            };
+            drop(wrap_key);
+            let bridge_reg = match bridges {
+                Some(bp) => bridge::BridgeRegistry::from_json_file(&bp)
+                    .map_err(|e| format!("[ERROR] Failed to load bridges config: {}", e))?,
+                None => bridge::BridgeRegistry::default(),
+            };
+
+            let (resolved_pid_file, pid_file_explicit) = if no_pid_file {
+                (None, false)
+            } else if let Some(pf) = pid_file {
+                (Some(pf), true)
+            } else {
+                (Some(runtime::default_pid_file_for_input(&input)), false)
+            };
+
+            let state = runtime::RuntimeState {
+                app,
+                db: database,
+                auth: auth_engine,
+                bridges: bridge_reg,
+                assets_dir: assets,
+                uploads_dir: uploads,
+                ws_hubs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                config: runtime::RuntimeConfig {
+                    rate_get,
+                    rate_post,
+                    max_body_bytes: max_body_mb.max(1).saturating_mul(1024 * 1024),
+                    session_ttl_secs: session_ttl,
+                    csp_allow,
+                    cors_origin,
+                    trust_proxy,
+                    allow_private_fetch,
+                    pid_file: resolved_pid_file,
+                    pid_file_explicit,
+                    reuse_port: !no_reuse_port,
+                },
+            };
+            runtime::serve(state, &addr).map_err(|e| format!("[SERVER ERROR] {}", e))?;
+        }
+    }
+    Ok(())
+}

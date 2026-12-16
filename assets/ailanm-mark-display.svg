@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="226 226 572 572" width="572" height="572" fill="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="ailanm-d-leftMain" x1="250" y1="226" x2="540" y2="798" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="30%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-leftOuter" x1="226" y1="226" x2="458" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="55%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-leftInner" x1="380" y1="450" x2="500" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#047857"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-rightMain" x1="540" y1="280" x2="798" y2="798" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="60%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-rightInner" x1="524" y1="333" x2="640" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="55%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-rightOuter" x1="585" y1="272" x2="798" y2="798" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#046C4E"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-crownGlint" x1="458" y1="226" x2="566" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="42%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-diaTL" x1="444" y1="508" x2="512" y2="576" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-diaTR" x1="512" y1="508" x2="580" y2="576" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-diaBL" x1="444" y1="576" x2="512" y2="644" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-diaBR" x1="512" y1="576" x2="580" y2="644" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#047857"/>
+      <stop offset="100%" stop-color="#065F46"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-iceSeam" x1="444" y1="576" x2="546" y2="508" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.4"/>
+    </linearGradient>
+    <linearGradient id="ailanm-d-apexSeam" x1="500" y1="323" x2="575" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <polygon points="458,226 566,226 575,248 500,323 500,472 396,576 488,668 488,716 414,642 348,798 250,798 226,774" fill="url(#ailanm-d-leftMain)"/>
+    <polygon points="458,226 472,240 248,770 258,782 250,798 226,774" fill="url(#ailanm-d-leftOuter)"/>
+    <polygon points="500,472 396,576 376,576 486,466 486,337 500,323" fill="url(#ailanm-d-leftInner)"/>
+    <polygon points="376,576 396,576 488,668 488,716 414,642" fill="#059669"/>
+    <polygon points="396,576 405,576 488,659 488,668" fill="#34D399" opacity="0.55"/>
+    <polygon points="258,782 341,782 348,798 250,798" fill="#047857"/>
+    <polygon points="458,226 566,226 558,239 470,239" fill="url(#ailanm-d-crownGlint)"/>
+    <line x1="470" y1="239" x2="258" y2="782" stroke="#34D399" stroke-width="1.75" stroke-opacity="0.45"/>
+    <polygon points="585,272 798,774 774,798 676,798 610,642 536,716 536,668 628,576 524,472 524,333" fill="url(#ailanm-d-rightMain)"/>
+    <polygon points="585,272 592,288 538,342 538,466 648,576 628,576 524,472 524,333" fill="url(#ailanm-d-rightInner)"/>
+    <polygon points="585,272 798,774 774,798 766,782 776,770 577,292" fill="url(#ailanm-d-rightOuter)"/>
+    <polygon points="628,576 648,576 610,642 536,716 536,668" fill="#047857"/>
+    <polygon points="619,576 628,576 536,668 536,659" fill="#10B981" opacity="0.7"/>
+    <polygon points="683,782 766,782 774,798 676,798" fill="#046C4E"/>
+    <polyline points="585,272 524,333 524,472" stroke="#34D399" stroke-width="2" stroke-opacity="0.65" stroke-linejoin="miter"/>
+    <line x1="575" y1="248" x2="500" y2="323" stroke="url(#ailanm-d-apexSeam)" stroke-width="6" stroke-linecap="butt"/>
+    <polygon points="512,508 512,576 444,576" fill="url(#ailanm-d-diaTL)"/>
+    <polygon points="512,508 580,576 512,576" fill="url(#ailanm-d-diaTR)"/>
+    <polygon points="444,576 512,576 512,644" fill="url(#ailanm-d-diaBL)"/>
+    <polygon points="512,576 580,576 512,644" fill="url(#ailanm-d-diaBR)"/>
+    <polygon points="512,544 544,576 512,608 480,576" fill="#090B10" opacity="0.22"/>
+    <polygon points="512,544 512,576 480,576" fill="#34D399" opacity="0.42"/>
+    <polygon points="512,544 544,576 512,576" fill="#10B981" opacity="0.22"/>
+    <polyline points="444,576 512,508 544,540" stroke="url(#ailanm-d-iceSeam)" stroke-width="6" stroke-linecap="butt" stroke-linejoin="miter"/>
+    <line x1="512" y1="508" x2="512" y2="644" stroke="#090B10" stroke-width="1.5" stroke-opacity="0.32"/>
+    <line x1="444" y1="576" x2="580" y2="576" stroke="#090B10" stroke-width="1.5" stroke-opacity="0.32"/>
+    <polygon points="512,374 518,380 512,386 506,380" fill="#38BDF8"/>
+    <polygon points="512,404 518,410 512,416 506,410" fill="#34D399"/>
+    <polygon points="512,434 518,440 512,446 506,440" fill="#38BDF8"/>
+  </g>
+</svg>

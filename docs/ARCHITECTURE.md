@@ -1,0 +1,44 @@
+# AILanm Architecture & Zero-Trust Cryptographic Model
+
+AILanm is designed around a single core principle: **AI agents should be able to build, test, and package full-stack production web apps at full speed without ever possessing production secrets — and compromised servers should leak zero plaintext source, zero credentials, and zero user PII.**
+
+---
+
+## 1. End-to-End Pipeline
+
+```mermaid
+flowchart LR
+    AI["AI Agent / Compiler"] -->|"◈IR1 (Symbolic Opcodes + hex/b64)"| Check["ailanm check & test"]
+    Check -->|"256-bit build_salt + Fisher-Yates Shuffle"| Seal["ailanm seal (--seal-pk spk)"]
+    Seal -->|"AONT (BLAKE3) + XChaCha20-Poly1305"| AIW["app.aiw (◈AIW2 Braille)"]
+    Owner["Site Owner (Offline ssk)"] -->|"--token-stdin / --token-file"| Serve["ailanm serve (RAM-only Unseal)"]
+    Serve -->|"Zeroize 0x00 before bind()"| Net["HTTP + WS + SSE (SO_REUSEPORT)"]
+    Net -->|"⌘4F(expr) via offline Vault PK"| Vault["SQLite WAL / Postgres (◈VAULT1)"]
+```
+
+---
+
+## 2. Cryptographic Layers
+
+### A. Per-Build Shuffled Bytecode
+Every `ailanm seal` invocation generates a fresh 256-bit `build_salt` and performs a **Fisher-Yates permutation** over opcodes `0..=255`. Two builds of the exact same `◈IR1` source produce completely different internal opcode tables and ciphertexts.
+
+### B. All-Or-Nothing Transform (`BLAKE3` + `XChaCha20-Poly1305`)
+Before encryption, the compiled payload undergoes an **All-Or-Nothing Transform (AONT)** using `BLAKE3`. Partial slices (first, middle, or last bytes) cannot be decrypted independently; losing even 1 byte makes recovery cryptographically impossible. The output is then encrypted with `XChaCha20-Poly1305` (24-byte `OsRng` nonce) and rendered as Unicode Braille (`◈AIW1` or `◈AIW2`).
+
+### C. Asymmetric Blind-Sealing (`◈AIW2`: `ailanm_spk_` / `ailanm_ssk_`)
+- **Builder / AI Agent:** Holds only the X25519 **Seal Public Key** (`ailanm_spk_...`). Can compile and seal `app_next.aiw` blindly, but **cannot unseal** any `.aiw` file.
+- **Owner / Runtime:** Holds the X25519 **Seal Secret Key** (`ailanm_ssk_...`). Supplies it once at boot/reload via TTY prompt, `--token-stdin`, `--token-file`, or `--token-env`. `ailanm serve` unseals into RAM and immediately overwrites the secret buffer with `0x00` (`zeroize`).
+
+### D. Zero-Knowledge Database Fields (`◈VAULT1` & `⌘4B`)
+- Sensitive user fields (`email`, `name`, `notes`, tokens) are sealed on the server with `⌘4F(expr)` using only the owner's offline **X25519 Vault Public Key** (`ailanm_pk_...`).
+- Exact lookups without exposing plaintext PII use `⌘4B(expr)` (**128-bit BLAKE3 keyed blind index**, `bi_...`) derived from the persistent wrapped session key.
+- Offline decryption happens strictly on the owner's machine via `ailanm vault-open` using `ailanm_sk_...`.
+
+---
+
+## 3. Zero-Downtime & Persistence Architecture
+
+- **Default-ON `SO_REUSEPORT` Handover:** On Unix, `ailanm serve` binds the listening socket with `SO_REUSEPORT`, atomically writes its PID to `<input>.pid` (or `--pid-file <PATH>`), verifies the previous PID belongs to `ailanm`, and sends `SIGTERM`. The old instance drains in-flight connections, closes WebSockets cleanly, checkpoints SQLite WAL, and exits with **zero `502` downtime**.
+- **Zero-Logout Restarts:** By default, a 256-bit `session_key_v1` is wrapped with a key derived from the Master Token / Seal SK and persisted in `_ailanm_kv`. Rolling restarts and `ailanm rekey` unwrap or re-wrap this key seamlessly without invalidating active user sessions.
+- **Database Backends:** Single-node **SQLite (WAL + `BEGIN IMMEDIATE` transactions)** or multi-node **PostgreSQL** with default `rustls` TLS (`webpki-roots`) and a bounded 16-connection `PgPool`.

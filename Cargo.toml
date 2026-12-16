@@ -1,0 +1,33 @@
+[package]
+name = "ailanm"
+version = "0.1.0"
+edition = "2021"
+description = "AILanm — AI-Native Zero-Human-Readable Web Programming Language, Cryptographic Sealer & Runtime"
+license = "MIT"
+
+[dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+blake3 = "1.5"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "rustls-tls", "hostname"] }
+postgres = { version = "0.19", features = ["with-serde_json-1"] }
+tokio-postgres-rustls = "0.13"
+rustls = "0.23"
+webpki-roots = "0.26"
+rand = "0.8"
+rpassword = "7.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["ws"] }
+ureq = { version = "2.10", features = ["json"] }
+url = "2.5"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }
+socket2 = "0.6"

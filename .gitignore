@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.aiw
+*.aiw.tmp
+*.db
+*.db-shm
+*.db-wal
+*.pid
+*.pid.tmp.*
+*.log
+.env
+.env.*
+uploads/
+.DS_Store

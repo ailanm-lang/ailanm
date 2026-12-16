@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 232 64" width="232" height="64" fill="none" role="img" aria-label="AILanm">
+  <title>AILanm</title>
+  <defs>
+    <linearGradient id="ailanm-ll-left" x1="250" y1="226" x2="540" y2="798" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="35%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="ailanm-ll-right" x1="540" y1="280" x2="798" y2="798" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="60%" stop-color="#047857"/>
+      <stop offset="100%" stop-color="#065F46"/>
+    </linearGradient>
+    <linearGradient id="ailanm-ll-glint" x1="458" y1="226" x2="566" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(2 6) scale(0.090909) translate(-226 -226)">
+    <polygon points="458,226 566,226 575,248 500,323 500,472 396,576 488,668 488,716 414,642 348,798 250,798 226,774" fill="url(#ailanm-ll-left)"/>
+    <polygon points="458,226 566,226 558,242 470,242" fill="url(#ailanm-ll-glint)"/>
+    <polygon points="585,272 798,774 774,798 676,798 610,642 536,716 536,668 628,576 524,472 524,333" fill="url(#ailanm-ll-right)"/>
+    <line x1="575" y1="248" x2="500" y2="323" stroke="#0284C7" stroke-width="11" stroke-linecap="butt"/>
+    <polygon points="512,508 512,576 444,576" fill="#10B981"/>
+    <polygon points="512,508 580,576 512,576" fill="#047857"/>
+    <polygon points="444,576 512,576 512,644" fill="#065F46"/>
+    <polygon points="512,576 580,576 512,644" fill="#064E3B"/>
+    <polyline points="444,576 512,508 546,542" stroke="#0284C7" stroke-width="11" stroke-linecap="butt" stroke-linejoin="miter"/>
+  </g>
+  <text x="68" y="43" fill="#090B10" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="33" font-weight="700" letter-spacing="-0.5">AILanm</text>
+</svg>
