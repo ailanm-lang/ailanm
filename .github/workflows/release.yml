@@ -35,12 +35,14 @@ jobs:
             os: ubuntu-24.04-arm
             ext: tar.gz
             musl: false
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            ext: tar.gz
+            musl: false
           - target: aarch64-apple-darwin
             os: macos-latest
             ext: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            ext: tar.gz
+            musl: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             ext: zip
