@@ -19,12 +19,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            ext: tar.gz
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+            musl: true
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             ext: tar.gz
+            musl: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             ext: tar.gz
+            musl: false
           - target: aarch64-apple-darwin
             os: macos-latest
             ext: tar.gz
@@ -45,7 +55,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install musl toolchain
+        if: matrix.musl == true
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package Unix archive

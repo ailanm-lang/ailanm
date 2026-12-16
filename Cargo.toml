@@ -3,7 +3,7 @@ name = "ailanm"
 version = "0.1.0"
 edition = "2021"
 description = "AILanm — AI-Native Zero-Human-Readable Web Programming Language, Cryptographic Sealer & Runtime"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 argon2 = "0.5"

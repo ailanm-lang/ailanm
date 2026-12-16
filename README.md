@@ -15,7 +15,7 @@
 <p>
   <a href="https://github.com/ailanm-lang/ailanm/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ailanm-lang/ailanm/ci.yml?branch=main&style=flat-square&label=CI&color=10B981" alt="CI"></a>
   <a href="https://github.com/ailanm-lang/ailanm/releases/latest"><img src="https://img.shields.io/github/v/release/ailanm-lang/ailanm?style=flat-square&label=Release&color=38BDF8" alt="Latest Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-F59E0B?style=flat-square" alt="License: MIT OR Apache-2.0"></a>
   <a href="https://ailanm.181883.xyz"><img src="https://img.shields.io/badge/Live%20Demo-ailanm.181883.xyz-10B981?style=flat-square" alt="Live Demo"></a>
 </p>
 
@@ -133,3 +133,14 @@ ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 | **[Production Deployment Guide](docs/DEPLOYMENT.md)** | Systemd `LoadCredential`, Nginx reverse proxy, Postgres TLS, and key rotation |
 | **[Security Policy](SECURITY.md)** | Vulnerability reporting and cryptographic guarantees |
 | **[Contributing](CONTRIBUTING.md)** | Local dev setup, clippy/test rules, and PR checklist |
+
+---
+
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.

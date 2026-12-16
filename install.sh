@@ -21,7 +21,17 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "$OS" in
-    Linux)  OS_PART="unknown-linux-gnu" ;;
+    Linux)
+        LIBC="${AILANM_LIBC:-musl}"
+        case "$LIBC" in
+            musl) OS_PART="unknown-linux-musl" ;;
+            gnu)  OS_PART="unknown-linux-gnu" ;;
+            *)
+                echo "[ERROR] Unsupported AILANM_LIBC: $LIBC (use musl or gnu)" >&2
+                exit 1
+                ;;
+        esac
+        ;;
     Darwin) OS_PART="apple-darwin" ;;
     *)
         echo "[ERROR] Unsupported OS: $OS (use install.ps1 on Windows)" >&2
