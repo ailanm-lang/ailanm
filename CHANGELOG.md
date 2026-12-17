@@ -5,7 +5,8 @@ All notable changes to **AILanm** are documented in this file.
 ## [Unreleased] (targeting v0.1.3 / v0.2.0)
 
 ### Security & Reliability
-- **Per-Session CSRF Binding (`src/runtime.rs`, `src/auth.rs`):** CSRF tokens for authenticated users are now bound to the session `jti` (unique token ID) rather than only `sub`, isolating CSRF tokens per login session.
+- **Per-Session CSRF Binding (`src/runtime.rs`, `src/auth.rs`):** CSRF tokens for authenticated users are now bound to the session `jti` (unique token ID) rather than only `sub`, isolating CSRF tokens per login session. `Stmt::SetSession` and `Stmt::ClearSession` also sync `session_jti`, `session_user`, and `session_role` immediately within `ExecCtx` so same-response forms always emit matching CSRF tokens.
+- **GitHub Actions Node 24 Compatibility (`.github/workflows/`):** Upgraded `actions/checkout` (`v7`), `actions/upload-artifact` (`v7`), `actions/download-artifact` (`v8`), and `softprops/action-gh-release` (`v3`) to eliminate Node.js 20 deprecation warnings.
 - **Non-Linux PID Handover Guard (`src/runtime.rs`):** On Unix systems without `/proc`, `handover_pid_file` now checks `ps -p <pid> -o comm=` before sending `SIGTERM`, preventing accidental signals to recycled PIDs.
 - **CI Security Audit (`.github/workflows/ci.yml`):** Added `cargo audit` job (via `taiki-e/install-action@v2`, ignoring `RUSTSEC-2026-0620` as `x25519-dalek` x-only multiplication is unaffected) to monitor dependency advisories on every push/PR.
 - **SQLite CVE Fix (`Cargo.toml`, `Cargo.lock`):** Upgraded `rusqlite` to `0.41.1` (`libsqlite3-sys 0.39.1`, bundling patched SQLite `3.54.1`) to resolve `RUSTSEC-2026-0459` (`CVE-2026-119375`).
