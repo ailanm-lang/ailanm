@@ -152,14 +152,16 @@ ailanm serve app.aiw \
   --cors-origin "" \
   --trust-proxy \
   --allow-private-fetch \
-  --ephemeral-sessions
+  --ephemeral-sessions \
+  --daemon \
+  --log-file ./app.log
 ```
 
 Every dynamic route response enforces HSTS preload, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `COOP`, `COEP`, `CORP`, and `Cache-Control: no-store` (except `⌘94` raw responses like `/robots.txt` / `/sitemap.xml` which omit `no-store`; HTML responses also enforce per-request cryptographic CSP `nonce`). Static `/assets/` and `/uploads/` use `Cache-Control: public, max-age=86400` + `ETag`, with `/uploads/` additionally sandboxed via `Content-Security-Policy: default-src 'none'; sandbox`.
 
 - **Proxy Headers (`--trust-proxy`):** `X-Real-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto` are only trusted from loopback proxies (`127.0.0.1`/`::1`) unless `--trust-proxy` is enabled.
-- **SSRF & Outbound Limits (`⌘71`):** Only `http://`/`https://` URLs to public IPs are allowed by default (`15s` timeout, `4 MB` max response, no redirects). Use `--allow-private-fetch` only if private/loopback fetches are intentionally required.
-- **WebSocket (`⌘15`):** Enforces a `64 KB` max message size and `60` messages per `10s` per-connection rate limit.
+- **SSRF & Outbound Limits (`⌘71` / `⌘72`):** Only public IPs are allowed by default for both HTTP fetches (`http://`/`https://`, `15s` timeout, `4 MB` max response, no redirects) and SMTP relays (`⌘72`). Use `--allow-private-fetch` only if private/loopback destinations are intentionally required.
+- **WebSocket (`⌘15`):** Enforces a `64 KB` max message size, `60` messages per `10s` per-connection rate limit, `401 Unauthorized` at upgrade time when the route references `#1`/`#2` without a valid session, and live session revocation checks on incoming messages and broadcasts.
 - **Key Rotation & Zero-Downtime Rekey:**
   - `ailanm seal-keypair` — Generate X25519 Seal Keypair (`ailanm_spk_...` / `ailanm_ssk_...`) for `◈AIW2` blind-sealing.
   - `ailanm rekey -i app.aiw -o app_new.aiw [--db data.db | --pg <dsn> | --seal-pk <ailanm_spk_...>]` — Rotate Master Token (`◈AIW1`) or Seal Keypair (`◈AIW2`) and re-wrap persistent `session_key_v1` (atomic write + `--seal-pk` blind rekey).

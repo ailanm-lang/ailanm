@@ -167,9 +167,13 @@ fn now_secs() -> i64 {
 }
 
 pub fn valid_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            s.len() <= 64 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
 }
 
 impl Database {
@@ -318,10 +322,6 @@ impl Database {
             .map(|n| n.max(0) as usize)
             .unwrap_or(0);
         let asc = filter.get("_asc").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
-        let has_field_filter = filter
-            .keys()
-            .any(|k| !matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc"));
-        let sql_pagination = search_q.is_none() && !has_field_filter && (limit.is_some() || offset > 0);
         let order_dir = if asc { "ASC" } else { "DESC" };
         let max_needed = limit.map(|l| offset.saturating_add(l));
 
@@ -372,7 +372,7 @@ impl Database {
                                     && s.parse::<f64>().is_err() =>
                             {
                                 let idx = bind_vals.len() + 1;
-                                where_clauses.push(format!("CAST(json_extract(data, '$.{}') AS TEXT) = ?{}", k, idx));
+                                where_clauses.push(format!("CAST(json_extract(data, '$.\"{}\"') AS TEXT) = ?{}", k, idx));
                                 bind_vals.push(rusqlite::types::Value::Text(s.clone()));
                             }
                             _ => {}
@@ -551,16 +551,14 @@ impl Database {
             }
         }
 
-        if !sql_pagination {
-            if offset > 0 {
-                if offset >= results.len() {
-                    return Ok(Vec::new());
-                }
-                results = results.split_off(offset);
+        if offset > 0 {
+            if offset >= results.len() {
+                return Ok(Vec::new());
             }
-            if let Some(lim) = limit {
-                results.truncate(lim);
-            }
+            results = results.split_off(offset);
+        }
+        if let Some(lim) = limit {
+            results.truncate(lim);
         }
         Ok(results)
     }
@@ -656,7 +654,7 @@ impl Database {
                                 {
                                     let idx = bind_vals.len() + 1;
                                     where_clauses.push(format!(
-                                        "CAST(json_extract(data, '$.{}') AS TEXT) = ?{}",
+                                        "CAST(json_extract(data, '$.\"{}\"') AS TEXT) = ?{}",
                                         k, idx
                                     ));
                                     bind_vals.push(rusqlite::types::Value::Text(s.clone()));
@@ -687,7 +685,7 @@ impl Database {
                         if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
                             let mut with_id = obj.clone();
                             with_id.insert("id".to_string(), Value::from(id));
-                            with_id.insert("created_at".to_string(), Value::from(created_at));
+                            with_id.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
                             if matches_filter(&with_id, filter) {
                                 for (k, v) in updates {
                                     obj.insert(k.clone(), v.clone());
@@ -787,7 +785,7 @@ impl Database {
                     if let Value::Object(mut obj) = data_val {
                         let mut with_id = obj.clone();
                         with_id.insert("id".to_string(), Value::from(id));
-                        with_id.insert("created_at".to_string(), Value::from(created_at));
+                        with_id.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
                         if matches_filter(&with_id, filter) {
                             for (k, v) in updates {
                                 obj.insert(k.clone(), v.clone());
@@ -856,7 +854,7 @@ impl Database {
                                 {
                                     let idx = bind_vals.len() + 1;
                                     where_clauses.push(format!(
-                                        "CAST(json_extract(data, '$.{}') AS TEXT) = ?{}",
+                                        "CAST(json_extract(data, '$.\"{}\"') AS TEXT) = ?{}",
                                         k, idx
                                     ));
                                     bind_vals.push(rusqlite::types::Value::Text(s.clone()));
@@ -886,7 +884,7 @@ impl Database {
                     for (id, data_str, created_at) in rows {
                         if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
                             obj.insert("id".to_string(), Value::from(id));
-                            obj.insert("created_at".to_string(), Value::from(created_at));
+                            obj.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
                             if matches_filter(&obj, filter) {
                                 conn.execute("DELETE FROM _ailanm_records WHERE id = ?1", params![id])
                                     .map_err(|e| format!("DB delete error: {}", e))?;
@@ -977,7 +975,7 @@ impl Database {
                     let created_at: i64 = row.get(2);
                     if let Value::Object(mut obj) = data_val {
                         obj.insert("id".to_string(), Value::from(id));
-                        obj.insert("created_at".to_string(), Value::from(created_at));
+                        obj.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
                         if matches_filter(&obj, filter) {
                             tx.execute("DELETE FROM _ailanm_records WHERE id = $1", &[&id])
                                 .map_err(|e| format!("Postgres delete error: {}", e))?;
@@ -1004,12 +1002,22 @@ impl Database {
             DbBackend::Sqlite(c) => {
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
                 conn.execute(
+                    "UPDATE _ailanm_resets SET used = 1 WHERE LOWER(email) = LOWER(?1) AND used = 0",
+                    params![email],
+                )
+                .map_err(|e| format!("Reset token invalidate error: {}", e))?;
+                conn.execute(
                     "INSERT INTO _ailanm_resets (token_hash, email, expires_at, used) VALUES (?1, ?2, ?3, 0)",
                     params![hash, email, expires],
                 )
                 .map_err(|e| format!("Reset token insert error: {}", e))?;
             }
             DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+                pg.execute(
+                    "UPDATE _ailanm_resets SET used = 1 WHERE LOWER(email) = LOWER($1) AND used = 0",
+                    &[&email],
+                )
+                .map_err(|e| format!("Reset token invalidate error: {}", e))?;
                 pg.execute(
                     "INSERT INTO _ailanm_resets (token_hash, email, expires_at, used) VALUES ($1, $2, $3, 0)",
                     &[&hash, &email, &expires],
@@ -1058,7 +1066,7 @@ impl Database {
         code: String,
     ) -> Result<String, String> {
         let expires = now_secs().saturating_add(ttl_secs.max(1));
-        let t = target.trim();
+        let t = target.trim().to_lowercase();
 
         match &self.backend {
             DbBackend::Sqlite(c) => {
@@ -1097,7 +1105,7 @@ impl Database {
     }
 
     pub fn verify_otp_hash(&self, target: &str, candidate: &str) -> Result<bool, String> {
-        let t = target.trim();
+        let t = target.trim().to_lowercase();
         let now = now_secs();
 
         match &self.backend {
@@ -1372,6 +1380,7 @@ impl Database {
 
         let mut rows_updated = 0usize;
         let mut fields_rekeyed = 0usize;
+        let mut fields_skipped = 0usize;
 
         match &self.backend {
             DbBackend::Sqlite(c) => {
@@ -1399,6 +1408,7 @@ impl Database {
                                 old_sk,
                                 new_pk,
                                 &mut fields_rekeyed,
+                                &mut fields_skipped,
                                 &mut changed,
                             )?;
                             if changed {
@@ -1434,7 +1444,14 @@ impl Database {
                     let id: i64 = row.get(0);
                     let mut val: Value = row.get(1);
                     let mut changed = false;
-                    rekey_json_val(&mut val, old_sk, new_pk, &mut fields_rekeyed, &mut changed)?;
+                    rekey_json_val(
+                        &mut val,
+                        old_sk,
+                        new_pk,
+                        &mut fields_rekeyed,
+                        &mut fields_skipped,
+                        &mut changed,
+                    )?;
                     if changed {
                         tx.execute(
                             "UPDATE _ailanm_records SET data = $1 WHERE id = $2",
@@ -1449,6 +1466,12 @@ impl Database {
                 Ok(())
             })?,
         }
+        if fields_skipped > 0 {
+            eprintln!(
+                "[REKEY-VAULT WARN] {} ◈VAULT1 field(s) could not be opened with the old key and were left unchanged.",
+                fields_skipped
+            );
+        }
         Ok((rows_updated, fields_rekeyed))
     }
 }
@@ -1458,6 +1481,7 @@ fn rekey_json_val(
     old_sk: &str,
     new_pk: &str,
     fields_rekeyed: &mut usize,
+    fields_skipped: &mut usize,
     changed: &mut bool,
 ) -> Result<(), String> {
     match v {
@@ -1472,6 +1496,7 @@ fn rekey_json_val(
                         *changed = true;
                     }
                     Err(e) => {
+                        *fields_skipped += 1;
                         eprintln!("[REKEY-VAULT WARN] Skipped ◈VAULT1 field that failed to open with old SK: {}", e);
                     }
                 }
@@ -1479,17 +1504,32 @@ fn rekey_json_val(
         }
         Value::Array(arr) => {
             for item in arr {
-                rekey_json_val(item, old_sk, new_pk, fields_rekeyed, changed)?;
+                rekey_json_val(item, old_sk, new_pk, fields_rekeyed, fields_skipped, changed)?;
             }
         }
         Value::Object(map) => {
             for (_, val) in map.iter_mut() {
-                rekey_json_val(val, old_sk, new_pk, fields_rekeyed, changed)?;
+                rekey_json_val(val, old_sk, new_pk, fields_rekeyed, fields_skipped, changed)?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn scalar_eq(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Value::String(s), Value::Number(n)) | (Value::Number(n), Value::String(s)) => {
+            *s == n.to_string()
+        }
+        (Value::String(s), Value::Bool(bv)) | (Value::Bool(bv), Value::String(s)) => {
+            (*bv && s == "true") || (!*bv && s == "false")
+        }
+        _ => false,
+    }
 }
 
 fn matches_filter(obj: &Map<String, Value>, filter: &Map<String, Value>) -> bool {
@@ -1498,8 +1538,7 @@ fn matches_filter(obj: &Map<String, Value>, filter: &Map<String, Value>) -> bool
             continue;
         }
         match obj.get(k) {
-            Some(ov) if ov == fv => {}
-            Some(ov) if ov.to_string().trim_matches('"') == fv.to_string().trim_matches('"') => {}
+            Some(ov) if scalar_eq(ov, fv) => {}
             _ => return false,
         }
     }

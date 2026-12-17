@@ -2,6 +2,15 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [Unreleased]
+
+### Security & Stability Audit Fixes (P0 / P1 / P2)
+- **WebSocket Session Enforcement (`src/runtime.rs`):** Routes referencing `#1`/`#2` now require an authenticated session at upgrade time (`401 Unauthorized`), re-verify session revocation on incoming messages and before forwarding broadcasts, enforce path-parameter precedence over client JSON, and cap/rate-limit binary frames.
+- **CSRF, Origin & SSRF Hardening (`src/runtime.rs`):** Enforced `https://` Origin/Referer scheme matching on HTTPS endpoints, treated `text/plain` POSTs as CSRF-protected simple requests, added IPv6 special-range SSRF blocks (`::/96`, `::ffff:0:0:0/96`, `2002::/16`, `2001::/32`, `2001:db8::/32`), added outbound host SSRF validation to `⌘72` SMTP relays, and sandboxed `⌘94` raw HTML/SVG/XHTML responses.
+- **Auth & Crypto Hardening (`src/auth.rs`, `src/crypto.rs`, `src/db.rs`):** Added monotonic millisecond timestamps to eliminate same-ms session revocation races, bound `session_key_v1` AEAD AAD with legacy fallback, enforced fail-closed clock checks (`now <= 0`), capped in-memory `revoked_jtis` when DB-backed, fixed per-bucket rate-limiter eviction windows, normalized OTP target case consistently, and invalidated prior unused password reset tokens on re-issue.
+- **IR Parser & Runtime Correctness (`src/ir.rs`, `src/runtime.rs`, `src/db.rs`, `src/bridge.rs`):** Fixed `strip_call` balanced-parenthesis matching and `⌘2A` `;`/`,` field splitting, refilled `blake3::OutputReader` XOF buffer in `generate_build_permutation`, enforced `$0..$99` register bounds and `⌘2B`/`⌘2C`/`⌘26`/`⌘2D` argument validation, added `eval_expr` argument bounds checks and exact `i64` comparisons, fixed `ArrayPush` in-place mutation and `ForEach` iteration caps, prevented silent bridge JSON truncation, fixed `valid_ident` + quoted SQLite JSON paths + exact `matches_filter` scalar equality, and moved multipart/file-download disk I/O into `spawn_blocking` with orphan upload cleanup and `64 MB` full-read caps.
+- **CLI, Daemon & Installer (`src/main.rs`, `install.ps1`):** Added `0o600` daemon log permissions, seek-based log tailing with 5s readiness warning, PID-unique temp files and DB rewrap rollback in `ailanm rekey`, `--json` error formatting, and exact PATH entry matching in `install.ps1`.
+
 ## [v0.1.6] — 2026-12-17
 
 ### Features & UX

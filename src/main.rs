@@ -7,7 +7,7 @@ mod runtime;
 
 use clap::{Parser, Subcommand};
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -378,9 +378,14 @@ fn spawn_daemon_serve(
 
     let log_path = log_file.unwrap_or_else(|| input.with_extension("log"));
     let start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-    let log_out = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut log_opts = fs::OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let log_out = log_opts
         .open(&log_path)
         .map_err(|e| format!("[ERROR] Failed to open log file {}: {}", log_path.display(), e))?;
     let log_err = log_out
@@ -413,18 +418,25 @@ fn spawn_daemon_serve(
     }
     drop(token);
 
+    let read_log_tail = || -> String {
+        let mut f = match fs::File::open(&log_path) {
+            Ok(f) => f,
+            Err(_) => return String::new(),
+        };
+        if f.seek(SeekFrom::Start(start_offset)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        let _ = f.take(64 * 1024).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
     let pid = child.id();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
-                let tail = fs::read(&log_path)
-                    .ok()
-                    .and_then(|b| {
-                        let off = (start_offset as usize).min(b.len());
-                        String::from_utf8(b[off..].to_vec()).ok()
-                    })
-                    .unwrap_or_default();
+                let tail = read_log_tail();
                 let detail = tail.trim();
                 return Err(if detail.is_empty() {
                     format!("[ERROR] Daemon exited early with status {}", st)
@@ -433,22 +445,18 @@ fn spawn_daemon_serve(
                 });
             }
             Ok(None) => {
-                if let Ok(b) = fs::read(&log_path) {
-                    let off = (start_offset as usize).min(b.len());
-                    if let Ok(txt) = std::str::from_utf8(&b[off..]) {
-                        if txt.contains("listening on http://") {
-                            println!(
-                                "[OK] AILanm daemon started (PID {}, log: {}).",
-                                pid,
-                                log_path.display()
-                            );
-                            return Ok(());
-                        }
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
+                let txt = read_log_tail();
+                if txt.contains("listening on http://") {
                     println!(
                         "[OK] AILanm daemon started (PID {}, log: {}).",
+                        pid,
+                        log_path.display()
+                    );
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    eprintln!(
+                        "[WARN] AILanm daemon spawned (PID {}, log: {}), but readiness was not confirmed within 5s; check the log file.",
                         pid,
                         log_path.display()
                     );
@@ -464,8 +472,13 @@ fn spawn_daemon_serve(
 }
 
 fn main() {
+    let want_json = std::env::args().skip(1).any(|a| a == "--json");
     if let Err(e) = run() {
-        eprintln!("{}", e);
+        if want_json {
+            println!("{}", serde_json::json!({ "ok": false, "error": e }));
+        } else {
+            eprintln!("{}", e);
+        }
         std::process::exit(1);
     }
 }
@@ -809,32 +822,56 @@ fn run() -> Result<(), String> {
                 (s, Some(nw), None, Some(new_tok))
             };
 
-            let tmp_out = output.with_extension("aiw.tmp");
+            let tmp_out = {
+                let mut p = output.as_os_str().to_os_string();
+                p.push(format!(".{}.tmp", std::process::id()));
+                PathBuf::from(p)
+            };
             fs::write(&tmp_out, sealed)
                 .map_err(|e| format!("[ERROR] Failed to write temp .aiw: {}", e))?;
 
             let mut rewrapped_pg = false;
             let mut rewrapped_db = false;
+            let mut pg_db_opt: Option<db::Database> = None;
+            let mut sqlite_db_opt: Option<db::Database> = None;
             if let Some(ref new_wrap) = new_wrap_opt {
                 if let Some(ref dsn) = pg {
-                    let database = db::Database::open_postgres(dsn)
-                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to connect PostgreSQL: {}", e) })?;
+                    let database = db::Database::open_postgres(dsn).map_err(|e| {
+                        let _ = fs::remove_file(&tmp_out);
+                        format!("[ERROR] Failed to connect PostgreSQL: {}", e)
+                    })?;
                     if auth::AuthEngine::rewrap_persistent_key(&database, &old_wrap, new_wrap)
-                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to re-wrap DB session key: {}", e) })?
+                        .map_err(|e| {
+                            let _ = fs::remove_file(&tmp_out);
+                            format!("[ERROR] Failed to re-wrap DB session key: {}", e)
+                        })?
                     {
                         rewrapped_pg = true;
+                        pg_db_opt = Some(database);
                         if !json_out {
                             println!("[OK] Re-wrapped persistent session_key_v1 in PostgreSQL.");
                         }
                     }
                 }
                 if let Some(ref db_path) = db {
-                    let database = db::Database::open(db_path)
-                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to open SQLite DB: {}", e) })?;
+                    let database = db::Database::open(db_path).map_err(|e| {
+                        let _ = fs::remove_file(&tmp_out);
+                        if let Some(ref pg_db) = pg_db_opt {
+                            let _ = auth::AuthEngine::rewrap_persistent_key(pg_db, new_wrap, &old_wrap);
+                        }
+                        format!("[ERROR] Failed to open SQLite DB: {}", e)
+                    })?;
                     if auth::AuthEngine::rewrap_persistent_key(&database, &old_wrap, new_wrap)
-                        .map_err(|e| { let _ = fs::remove_file(&tmp_out); format!("[ERROR] Failed to re-wrap DB session key: {}", e) })?
+                        .map_err(|e| {
+                            let _ = fs::remove_file(&tmp_out);
+                            if let Some(ref pg_db) = pg_db_opt {
+                                let _ = auth::AuthEngine::rewrap_persistent_key(pg_db, new_wrap, &old_wrap);
+                            }
+                            format!("[ERROR] Failed to re-wrap DB session key: {}", e)
+                        })?
                     {
                         rewrapped_db = true;
+                        sqlite_db_opt = Some(database);
                         if !json_out {
                             println!("[OK] Re-wrapped persistent session_key_v1 in {}.", db_path.display());
                         }
@@ -842,6 +879,14 @@ fn run() -> Result<(), String> {
                 }
             }
             fs::rename(&tmp_out, &output).map_err(|e| {
+                if let Some(ref new_wrap) = new_wrap_opt {
+                    if let Some(ref pg_db) = pg_db_opt {
+                        let _ = auth::AuthEngine::rewrap_persistent_key(pg_db, new_wrap, &old_wrap);
+                    }
+                    if let Some(ref sq_db) = sqlite_db_opt {
+                        let _ = auth::AuthEngine::rewrap_persistent_key(sq_db, new_wrap, &old_wrap);
+                    }
+                }
                 format!(
                     "[ERROR] Failed to rename {} -> {} (temp file preserved at {}): {}",
                     tmp_out.display(),

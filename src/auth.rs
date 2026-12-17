@@ -13,13 +13,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+type RateMap = Arc<Mutex<HashMap<String, (Vec<i64>, i64)>>>;
+
 #[derive(Clone)]
 pub struct AuthEngine {
     session_key: Zeroizing<[u8; 32]>,
     csrf_key: Zeroizing<[u8; 32]>,
     blind_key: Zeroizing<[u8; 32]>,
     otp_key: Zeroizing<[u8; 32]>,
-    rate_map: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    rate_map: RateMap,
     revoked_jtis: Arc<Mutex<HashMap<String, i64>>>,
     revoked_users: Arc<Mutex<HashMap<String, i64>>>,
     db: Option<Database>,
@@ -41,6 +43,24 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn monotonic_now_ms() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_MS: AtomicI64 = AtomicI64::new(0);
+    let now = now_millis();
+    let mut prev = LAST_MS.load(Ordering::Relaxed);
+    loop {
+        let next = if now > prev {
+            now
+        } else {
+            prev.saturating_add(1)
+        };
+        match LAST_MS.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -73,7 +93,8 @@ impl AuthEngine {
     /// Allows zero-logout restarts and Blue-Green deployments while keeping disk state encrypted.
     pub fn new_persistent(wrap_key: &[u8; 32], db: Database) -> Result<Self, String> {
         let key = if let Some(wrapped) = db.kv_get("session_key_v1")? {
-            let pt = crypto::unwrap_secret_with_key(wrap_key, &wrapped)
+            let pt = crypto::unwrap_secret_with_aad(wrap_key, &wrapped, b"session_key_v1")
+                .or_else(|_| crypto::unwrap_secret_with_key(wrap_key, &wrapped))
                 .map_err(|e| format!("Failed to unwrap persistent session key: {}", e))?;
             if pt.len() != 32 {
                 return Err("Corrupt persistent session key length".into());
@@ -84,7 +105,7 @@ impl AuthEngine {
         } else {
             let mut fresh = Zeroizing::new([0u8; 32]);
             OsRng.fill_bytes(&mut *fresh);
-            let wrapped = crypto::wrap_secret_with_key(wrap_key, &*fresh)
+            let wrapped = crypto::wrap_secret_with_aad(wrap_key, &*fresh, b"session_key_v1")
                 .map_err(|e| format!("Failed to wrap persistent session key: {}", e))?;
             db.kv_set("session_key_v1", &wrapped)?;
             fresh
@@ -115,9 +136,10 @@ impl AuthEngine {
         let Some(wrapped) = db.kv_get("session_key_v1")? else {
             return Ok(false);
         };
-        let pt = crypto::unwrap_secret_with_key(old_wrap, &wrapped)
+        let pt = crypto::unwrap_secret_with_aad(old_wrap, &wrapped, b"session_key_v1")
+            .or_else(|_| crypto::unwrap_secret_with_key(old_wrap, &wrapped))
             .map_err(|e| format!("Failed to unwrap session_key_v1 with old key: {}", e))?;
-        let rewrapped = crypto::wrap_secret_with_key(new_wrap, &pt)
+        let rewrapped = crypto::wrap_secret_with_aad(new_wrap, &pt, b"session_key_v1")
             .map_err(|e| format!("Failed to re-wrap session_key_v1 with new key: {}", e))?;
         db.kv_set("session_key_v1", &rewrapped)?;
         Ok(true)
@@ -125,7 +147,7 @@ impl AuthEngine {
 
     /// Compute a server-keyed BLAKE3 MAC for 6-digit OTPs so DB dumps cannot brute-force active codes.
     pub fn otp_mac(&self, target: &str, code: &str) -> String {
-        let msg = format!("{}:{}", target.trim(), code.trim());
+        let msg = format!("{}:{}", target.trim().to_lowercase(), code.trim());
         blake3::keyed_hash(&self.otp_key, msg.as_bytes())
             .to_hex()
             .to_string()
@@ -153,12 +175,15 @@ impl AuthEngine {
             Err(_) => return false,
         };
         if map.len() > 20_000 {
-            map.retain(|_, v| v.last().map(|&t| t >= cutoff).unwrap_or(false));
+            map.retain(|_, (v, win)| {
+                let bucket_cutoff = now - *win;
+                v.last().map(|&t| t >= bucket_cutoff).unwrap_or(false)
+            });
             if map.len() > 25_000 {
                 // Evict oldest half of buckets instead of wiping active attacker limits.
                 let mut by_ts: Vec<(String, i64)> = map
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.last().copied().unwrap_or(0)))
+                    .map(|(k, (v, _))| (k.clone(), v.last().copied().unwrap_or(0)))
                     .collect();
                 by_ts.sort_unstable_by_key(|(_, ts)| *ts);
                 let drop_count = by_ts.len() / 2;
@@ -167,7 +192,10 @@ impl AuthEngine {
                 }
             }
         }
-        let entries = map.entry(key.to_string()).or_default();
+        let (entries, stored_win) = map
+            .entry(key.to_string())
+            .or_insert_with(|| (Vec::new(), window_secs));
+        *stored_win = window_secs;
         entries.retain(|&t| t >= cutoff);
         if entries.len() >= max_hits {
             return false;
@@ -219,7 +247,7 @@ impl AuthEngine {
         OsRng.fill_bytes(&mut jti_raw);
         let jti = hex::encode(jti_raw);
         let now = now_secs();
-        let now_ms = now_millis();
+        let now_ms = monotonic_now_ms();
         let claims = SessionClaims {
             sub: user_id.to_string(),
             role: role.to_string(),
@@ -242,7 +270,7 @@ impl AuthEngine {
         let raw = hex::decode(payload_hex).ok()?;
         let claims: SessionClaims = serde_json::from_slice(&raw).ok()?;
         let now = now_secs();
-        if claims.exp <= now || claims.jti.is_empty() {
+        if now <= 0 || claims.exp <= now || claims.jti.is_empty() {
             return None;
         }
         match self.revoked_jtis.lock() {
@@ -289,7 +317,7 @@ impl AuthEngine {
         if uid.is_empty() {
             return;
         }
-        let now_ms = now_millis();
+        let now_ms = monotonic_now_ms();
         if let Ok(mut ru) = self.revoked_users.lock() {
             if ru.len() > 10_000 {
                 let mut by_ts: Vec<(String, i64)> =
@@ -314,6 +342,15 @@ impl AuthEngine {
                     let now = now_secs();
                     if rev.len() > 10_000 {
                         rev.retain(|_, &mut exp| exp >= now);
+                    }
+                    if self.db.is_some() && rev.len() > 25_000 {
+                        let mut by_exp: Vec<(String, i64)> =
+                            rev.iter().map(|(k, &e)| (k.clone(), e)).collect();
+                        by_exp.sort_unstable_by_key(|(_, e)| *e);
+                        let drop_count = by_exp.len() / 2;
+                        for (k, _) in by_exp.into_iter().take(drop_count) {
+                            rev.remove(&k);
+                        }
                     }
                     rev.insert(claims.jti.clone(), claims.exp);
                 }

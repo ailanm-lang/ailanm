@@ -125,17 +125,37 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             }
             let segs = v6.segments();
             let seg0 = segs[0];
+            let is_ipv4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_ipv4_translated = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0xffff
+                && segs[5] == 0;
             let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
             let is_nat64 = seg0 == 0x0064 && segs[1] == 0xff9b;
             let is_discard = seg0 == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_6to4 = seg0 == 0x2002;
+            let is_teredo = seg0 == 0x2001 && segs[1] == 0x0000;
+            let is_doc = seg0 == 0x2001 && segs[1] == 0x0db8;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || is_ipv4_compat
+                || is_ipv4_translated
                 || is_unique_local
                 || is_link_local
                 || is_nat64
                 || is_discard
+                || is_6to4
+                || is_teredo
+                || is_doc
         }
     }
 }
@@ -190,6 +210,44 @@ fn validate_outbound_url(raw_url: &str, allow_private: bool) -> Result<(url::Url
         return Err(format!("No addresses resolved for {}", host));
     }
     Ok((parsed, Some(safe_addrs)))
+}
+
+fn validate_outbound_host(host: &str, port: u16, allow_private: bool) -> Result<(), String> {
+    let h = host.trim();
+    if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid outbound host".to_string());
+    }
+    if allow_private {
+        return Ok(());
+    }
+    let lower_host = h.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+    {
+        return Err(format!("Blocked private/local host: {}", h));
+    }
+    if let Ok(ip) = h.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(format!("Blocked private/loopback/link-local IP: {}", ip));
+        }
+        return Ok(());
+    }
+    let addrs = (h, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {}: {}", h, e))?;
+    let mut found = false;
+    for addr in addrs {
+        if is_blocked_ip(addr.ip()) {
+            return Err(format!("Blocked resolved private/local IP: {}", addr.ip()));
+        }
+        found = true;
+    }
+    if !found {
+        return Err(format!("No addresses resolved for {}", h));
+    }
+    Ok(())
 }
 
 fn read_capped_string(resp: ureq::Response, max_bytes: usize) -> Result<String, String> {
@@ -458,7 +516,7 @@ fn is_https_hdr(hdrs: &HeaderMap, peer: SocketAddr, trust_proxy: bool) -> bool {
         .unwrap_or(false)
 }
 
-fn verify_same_origin(hdrs: &HeaderMap) -> bool {
+fn verify_same_origin(hdrs: &HeaderMap, is_https: bool) -> bool {
     if let Some(sfs) = get_hdr(hdrs, "sec-fetch-site") {
         if sfs.trim().eq_ignore_ascii_case("cross-site") {
             return false;
@@ -478,24 +536,34 @@ fn verify_same_origin(hdrs: &HeaderMap) -> bool {
             }
             return false;
         }
-        let o_host = o
-            .strip_prefix("https://")
-            .or_else(|| o.strip_prefix("http://"))
-            .unwrap_or(&o)
-            .split('/')
-            .next()
-            .unwrap_or("");
+        let rest = if is_https {
+            match o.strip_prefix("https://") {
+                Some(r) => r,
+                None => return false,
+            }
+        } else {
+            match o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")) {
+                Some(r) => r,
+                None => return false,
+            }
+        };
+        let o_host = rest.split('/').next().unwrap_or("");
         return o_host == host;
     }
     if let Some(referer) = get_hdr(hdrs, "referer") {
         let r = referer.trim().to_lowercase();
-        let r_host = r
-            .strip_prefix("https://")
-            .or_else(|| r.strip_prefix("http://"))
-            .unwrap_or(&r)
-            .split('/')
-            .next()
-            .unwrap_or("");
+        let rest = if is_https {
+            match r.strip_prefix("https://") {
+                Some(x) => x,
+                None => return false,
+            }
+        } else {
+            match r.strip_prefix("https://").or_else(|| r.strip_prefix("http://")) {
+                Some(x) => x,
+                None => return false,
+            }
+        };
+        let r_host = rest.split('/').next().unwrap_or("");
         if !r_host.is_empty() {
             return r_host == host;
         }
@@ -592,6 +660,42 @@ fn apply_common_security_headers(
     }
 }
 
+fn decode_static_rel_path(raw: &str) -> Option<String> {
+    let clean = raw.trim_start_matches('/').split('?').next().unwrap_or("");
+    if clean.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in clean.split('/') {
+        let bytes = seg.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let h1 = (bytes[i + 1] as char).to_digit(16)?;
+                let h2 = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((h1 << 4) | h2) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let decoded = String::from_utf8(out).ok()?;
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.contains('\0')
+        {
+            return None;
+        }
+        parts.push(decoded);
+    }
+    Some(parts.join("/"))
+}
+
 fn serve_static_dir(
     base_dir: &Path,
     rel_path: &str,
@@ -600,12 +704,9 @@ fn serve_static_dir(
     csp_allow: &str,
     cors_origin: &str,
 ) -> Option<Response<Body>> {
-    let clean_rel = rel_path.trim_start_matches('/').split('?').next().unwrap_or("");
-    if clean_rel.is_empty() || clean_rel.contains("..") {
-        return None;
-    }
+    let clean_rel = decode_static_rel_path(rel_path)?;
     let base_canon = fs::canonicalize(base_dir).ok()?;
-    let target = base_canon.join(clean_rel);
+    let target = base_canon.join(&clean_rel);
     let target_canon = fs::canonicalize(&target).ok()?;
     if !target_canon.starts_with(&base_canon) || !target_canon.is_file() {
         return None;
@@ -674,6 +775,7 @@ fn serve_static_dir(
                             .ok()?;
                         add_hdr_resp(&mut resp, "Content-Type", mime);
                         add_hdr_resp(&mut resp, "Accept-Ranges", "bytes");
+                        add_hdr_resp(&mut resp, "ETag", &etag);
                         add_hdr_resp(
                             &mut resp,
                             "Content-Range",
@@ -701,6 +803,16 @@ fn serve_static_dir(
         }
     }
 
+    const MAX_FULL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
+    if total > MAX_FULL_STATIC_BYTES {
+        let mut r = Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .body(Body::from("413 File too large for full read; use HTTP Range requests"))
+            .ok()?;
+        add_hdr_resp(&mut r, "Accept-Ranges", "bytes");
+        apply_common_security_headers(&mut r, None, false, csp_allow, cors_origin);
+        return Some(r);
+    }
     let bytes = fs::read(&target_canon).ok()?;
     let mut resp = Response::builder()
         .status(StatusCode::OK)
@@ -773,11 +885,17 @@ fn parse_multipart_in_memory(body: &[u8], boundary: &str) -> ParsedMultipart {
 fn persist_multipart_files(
     files: Vec<(String, String, Vec<u8>)>,
     uploads_dir: Option<&Path>,
-) -> HashMap<String, String> {
+) -> (HashMap<String, String>, Vec<PathBuf>) {
     let mut out = HashMap::new();
+    let mut saved_paths = Vec::new();
     if let Some(dir) = uploads_dir {
         let _ = fs::create_dir_all(dir);
+        // Deduplicate by field name (keep last) before touching disk to prevent orphan files.
+        let mut dedup: HashMap<String, (String, Vec<u8>)> = HashMap::new();
         for (fname_field, orig_file, data) in files {
+            dedup.insert(fname_field, (orig_file, data));
+        }
+        for (fname_field, (orig_file, data)) in dedup {
             let ext = Path::new(&orig_file)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -789,10 +907,11 @@ fn persist_multipart_files(
             let saved_path = dir.join(&saved_name);
             if fs::write(&saved_path, &data).is_ok() {
                 out.insert(fname_field, format!("/uploads/{}", saved_name));
+                saved_paths.push(saved_path);
             }
         }
     }
-    out
+    (out, saved_paths)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -898,272 +1017,314 @@ impl<'a> ExecCtx<'a> {
                 }
                 Ok(Value::Object(m))
             }
-            Expr::Call { op, args } => match *op {
-                0x30 => {
-                    let txt = val_to_string(&self.eval_expr(&args[0])?);
-                    let max_len = self.eval_expr(&args[1])?.as_i64().unwrap_or(1000).max(0) as usize;
-                    let trimmed: String = txt.trim().chars().take(max_len).collect();
-                    Ok(Value::String(trimmed))
-                }
-                0x33 => {
-                    let email = val_to_string(&self.eval_expr(&args[0])?).trim().to_lowercase();
-                    let ok = email.len() >= 5
-                        && email.len() <= 160
-                        && email.contains('@')
-                        && email.split('@').nth(1).map(|d| d.contains('.')).unwrap_or(false)
-                        && !email.contains(char::is_whitespace);
-                    Ok(Value::String(if ok { email } else { String::new() }))
-                }
-                0x35 => {
-                    if args.len() != 6 {
-                        return Err("⌘35 requires 6 args".into());
+            Expr::Call { op, args } => {
+                let req = |idx: usize| -> Result<&Expr, String> {
+                    args.get(idx)
+                        .ok_or_else(|| format!("Opcode 0x{:02X} missing required argument #{}", op, idx + 1))
+                };
+                match *op {
+                    0x30 => {
+                        let txt = val_to_string(&self.eval_expr(req(0)?)?);
+                        let max_len = self.eval_expr(req(1)?)?.as_i64().unwrap_or(1000).max(0) as usize;
+                        let trimmed: String = txt.trim().chars().take(max_len).collect();
+                        Ok(Value::String(trimmed))
                     }
-                    let pw = val_to_string(&self.eval_expr(&args[0])?);
-                    let min_len = val_to_i64(&self.eval_expr(&args[1])?).max(0) as usize;
-                    let need_upper = is_truthy(&self.eval_expr(&args[2])?);
-                    let need_lower = is_truthy(&self.eval_expr(&args[3])?);
-                    let need_digit = is_truthy(&self.eval_expr(&args[4])?);
-                    let need_special = is_truthy(&self.eval_expr(&args[5])?);
+                    0x33 => {
+                        let email = val_to_string(&self.eval_expr(req(0)?)?).trim().to_lowercase();
+                        let ok = email.len() >= 5
+                            && email.len() <= 160
+                            && !email.contains(char::is_whitespace)
+                            && !email.chars().any(|c| c.is_control())
+                            && match email.split_once('@') {
+                                Some((local, domain)) => {
+                                    !local.is_empty()
+                                        && !domain.is_empty()
+                                        && !domain.contains('@')
+                                        && domain.contains('.')
+                                        && !domain.starts_with('.')
+                                        && !domain.ends_with('.')
+                                        && !domain.contains("..")
+                                        && domain.split('.').all(|lbl| !lbl.is_empty())
+                                }
+                                None => false,
+                            };
+                        Ok(Value::String(if ok { email } else { String::new() }))
+                    }
+                    0x35 => {
+                        if args.len() != 6 {
+                            return Err("⌘35 requires 6 args".into());
+                        }
+                        let pw = val_to_string(&self.eval_expr(&args[0])?);
+                        let min_len = val_to_i64(&self.eval_expr(&args[1])?).max(0) as usize;
+                        let need_upper = is_truthy(&self.eval_expr(&args[2])?);
+                        let need_lower = is_truthy(&self.eval_expr(&args[3])?);
+                        let need_digit = is_truthy(&self.eval_expr(&args[4])?);
+                        let need_special = is_truthy(&self.eval_expr(&args[5])?);
 
-                    let ok = pw.len() <= 1024
-                        && pw.chars().count() >= min_len
-                        && (!need_upper || pw.chars().any(|c| c.is_uppercase()))
-                        && (!need_lower || pw.chars().any(|c| c.is_lowercase()))
-                        && (!need_digit || pw.chars().any(|c| c.is_ascii_digit()))
-                        && (!need_special
-                            || pw
-                                .chars()
-                                .any(|c| !c.is_alphanumeric() && !c.is_whitespace()));
-                    Ok(Value::from(if ok { 1 } else { 0 }))
-                }
-                0x4F => {
-                    let txt = val_to_string(&self.eval_expr(&args[0])?);
-                    if self.state.app.vault_pk.is_empty() {
-                        return Err("Vault Public Key not configured in ⌘02".into());
+                        let ok = pw.len() <= 1024
+                            && pw.chars().count() >= min_len
+                            && (!need_upper || pw.chars().any(|c| c.is_uppercase()))
+                            && (!need_lower || pw.chars().any(|c| c.is_lowercase()))
+                            && (!need_digit || pw.chars().any(|c| c.is_ascii_digit()))
+                            && (!need_special
+                                || pw
+                                    .chars()
+                                    .any(|c| !c.is_alphanumeric() && !c.is_whitespace()));
+                        Ok(Value::from(if ok { 1 } else { 0 }))
                     }
-                    let sealed = crypto::vault_seal(&self.state.app.vault_pk, txt.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                    Ok(Value::String(sealed))
-                }
-                0x40 => {
-                    let pw = val_to_string(&self.eval_expr(&args[0])?);
-                    let h = AuthEngine::hash_password(&pw)?;
-                    Ok(Value::String(h))
-                }
-                0x41 => {
-                    let pw = val_to_string(&self.eval_expr(&args[0])?);
-                    let hash = val_to_string(&self.eval_expr(&args[1])?);
-                    Ok(Value::from(if AuthEngine::verify_password(&pw, &hash) {
-                        1
-                    } else {
-                        0
-                    }))
-                }
-                0x44 => {
-                    let email = val_to_string(&self.eval_expr(&args[0])?);
-                    let tok = self.state.db.create_reset_token(&email, 900)?;
-                    Ok(Value::String(tok))
-                }
-                0x45 => {
-                    let tok = val_to_string(&self.eval_expr(&args[0])?);
-                    let email = self.state.db.consume_reset_token(&tok)?.unwrap_or_default();
-                    Ok(Value::String(email))
-                }
-                0x47 => {
-                    let target = val_to_string(&self.eval_expr(&args[0])?);
-                    let code = crate::db::Database::generate_otp_code();
-                    let mac = self.state.auth.otp_mac(&target, &code);
-                    let code = self.state.db.create_otp_keyed(&target, 300, &mac, code)?;
-                    Ok(Value::String(code))
-                }
-                0x48 => {
-                    let target = val_to_string(&self.eval_expr(&args[0])?);
-                    let code = val_to_string(&self.eval_expr(&args[1])?);
-                    let mac = self.state.auth.otp_mac(&target, &code);
-                    let ok = self.state.db.verify_otp_hash(&target, &mac)?;
-                    Ok(Value::from(if ok { 1 } else { 0 }))
-                }
-                0x49 => {
-                    let secret = val_to_string(&self.eval_expr(&args[0])?);
-                    let payload = val_to_string(&self.eval_expr(&args[1])?);
-                    let sig = val_to_string(&self.eval_expr(&args[2])?);
-                    let ok = verify_hmac_sha256(&secret, &payload, &sig);
-                    Ok(Value::from(if ok { 1 } else { 0 }))
-                }
-                0x4B => {
-                    let txt = val_to_string(&self.eval_expr(&args[0])?);
-                    Ok(Value::String(self.state.auth.blind_index(&txt)))
-                }
-                0x60 => {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    Ok(Value::from(ts))
-                }
-                0x61 => {
-                    if args.len() < 2 {
-                        return Err("⌘61 requires 2 arguments".into());
+                    0x4F => {
+                        let txt = val_to_string(&self.eval_expr(req(0)?)?);
+                        if self.state.app.vault_pk.is_empty() {
+                            return Err("Vault Public Key not configured in ⌘02".into());
+                        }
+                        let sealed = crypto::vault_seal(&self.state.app.vault_pk, txt.as_bytes())
+                            .map_err(|e| e.to_string())?;
+                        Ok(Value::String(sealed))
                     }
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    Ok(Value::from(if vals_equal(&a, &b) { 1 } else { 0 }))
-                }
-                0x62 => {
-                    let v = self.eval_expr(&args[0])?;
-                    Ok(Value::from(if is_truthy(&v) { 1 } else { 0 }))
-                }
-                0x63 => {
-                    let mut s = String::new();
-                    for a in args {
-                        s.push_str(&val_to_string(&self.eval_expr(a)?));
+                    0x40 => {
+                        let pw = val_to_string(&self.eval_expr(req(0)?)?);
+                        let h = AuthEngine::hash_password(&pw)?;
+                        Ok(Value::String(h))
                     }
-                    Ok(Value::String(s))
-                }
-                0x64 => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    if is_float_val(&a) || is_float_val(&b) {
-                        Ok(serde_json::json!(val_to_f64(&a) + val_to_f64(&b)))
-                    } else {
-                        Ok(Value::from(val_to_i64(&a).saturating_add(val_to_i64(&b))))
-                    }
-                }
-                0x65 => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    if is_float_val(&a) || is_float_val(&b) {
-                        Ok(serde_json::json!(val_to_f64(&a) - val_to_f64(&b)))
-                    } else {
-                        Ok(Value::from(val_to_i64(&a).saturating_sub(val_to_i64(&b))))
-                    }
-                }
-                0x66 => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    if is_float_val(&a) || is_float_val(&b) {
-                        Ok(serde_json::json!(val_to_f64(&a) * val_to_f64(&b)))
-                    } else {
-                        Ok(Value::from(val_to_i64(&a).saturating_mul(val_to_i64(&b))))
-                    }
-                }
-                0x67 => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    if is_float_val(&a) || is_float_val(&b) {
-                        let bf = val_to_f64(&b);
-                        Ok(serde_json::json!(if bf == 0.0 { 0.0 } else { val_to_f64(&a) / bf }))
-                    } else {
-                        let bi = val_to_i64(&b);
-                        Ok(Value::from(if bi == 0 {
-                            0
+                    0x41 => {
+                        let pw = val_to_string(&self.eval_expr(req(0)?)?);
+                        let hash = val_to_string(&self.eval_expr(req(1)?)?);
+                        Ok(Value::from(if AuthEngine::verify_password(&pw, &hash) {
+                            1
                         } else {
-                            val_to_i64(&a).checked_div(bi).unwrap_or(0)
+                            0
                         }))
                     }
-                }
-                0x68 => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    Ok(Value::from(if val_to_f64(&a) > val_to_f64(&b) { 1 } else { 0 }))
-                }
-                0x69 => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    Ok(Value::from(if val_to_f64(&a) < val_to_f64(&b) { 1 } else { 0 }))
-                }
-                0x6A => Ok(Value::from(
-                    if is_truthy(&self.eval_expr(&args[0])?)
-                        && is_truthy(&self.eval_expr(&args[1])?)
-                    {
-                        1
-                    } else {
-                        0
-                    },
-                )),
-                0x6B => Ok(Value::from(
-                    if is_truthy(&self.eval_expr(&args[0])?)
-                        || is_truthy(&self.eval_expr(&args[1])?)
-                    {
-                        1
-                    } else {
-                        0
-                    },
-                )),
-                0x6C => Ok(Value::from(if is_truthy(&self.eval_expr(&args[0])?) {
-                    0
-                } else {
-                    1
-                })),
-                0x6D => {
-                    let v = self.eval_expr(&args[0])?;
-                    let len = match v {
-                        Value::Array(a) => a.len() as i64,
-                        Value::Object(m) => m.len() as i64,
-                        Value::String(s) => s.chars().count() as i64,
-                        _ => 0,
-                    };
-                    Ok(Value::from(len))
-                }
-                0x6E => {
-                    let s = val_to_string(&self.eval_expr(&args[0])?);
-                    let sep = val_to_string(&self.eval_expr(&args[1])?);
-                    let parts: Vec<Value> = s.split(&sep).map(|x| Value::String(x.to_string())).collect();
-                    Ok(Value::Array(parts))
-                }
-                0x6F => {
-                    let s = val_to_string(&self.eval_expr(&args[0])?);
-                    let from = val_to_string(&self.eval_expr(&args[1])?);
-                    let to = val_to_string(&self.eval_expr(&args[2])?);
-                    Ok(Value::String(s.replace(&from, &to)))
-                }
-                0x79 => {
-                    let s = val_to_string(&self.eval_expr(&args[0])?);
-                    let parsed = serde_json::from_str::<Value>(&s).unwrap_or(Value::Null);
-                    Ok(parsed)
-                }
-                0x7A => {
-                    let a = val_to_i64(&self.eval_expr(&args[0])?);
-                    let b = val_to_i64(&self.eval_expr(&args[1])?);
-                    Ok(Value::from(if b == 0 { 0 } else { a.checked_rem(b).unwrap_or(0) }))
-                }
-                0x7B => {
-                    let mut items = Vec::with_capacity(args.len());
-                    for a in args {
-                        items.push(self.eval_expr(a)?);
+                    0x44 => {
+                        let email = val_to_string(&self.eval_expr(req(0)?)?);
+                        let tok = self.state.db.create_reset_token(&email, 900)?;
+                        Ok(Value::String(tok))
                     }
-                    Ok(Value::Array(items))
-                }
-                0x7C => {
-                    let hay = self.eval_expr(&args[0])?;
-                    let needle = self.eval_expr(&args[1])?;
-                    let hit = match hay {
-                        Value::Array(arr) => arr.contains(&needle),
-                        Value::Object(map) => map.contains_key(&val_to_string(&needle)),
-                        _ => val_to_string(&hay).contains(&val_to_string(&needle)),
-                    };
-                    Ok(Value::from(if hit { 1 } else { 0 }))
-                }
-                0x7D => {
-                    if args.len() < 2 {
-                        return Err("⌘6K requires 2 arguments".into());
+                    0x45 => {
+                        let tok = val_to_string(&self.eval_expr(req(0)?)?);
+                        let email = self.state.db.consume_reset_token(&tok)?.unwrap_or_default();
+                        Ok(Value::String(email))
                     }
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    Ok(Value::from(if !vals_equal(&a, &b) { 1 } else { 0 }))
+                    0x47 => {
+                        let target = val_to_string(&self.eval_expr(req(0)?)?);
+                        let code = crate::db::Database::generate_otp_code();
+                        let mac = self.state.auth.otp_mac(&target, &code);
+                        let code = self.state.db.create_otp_keyed(&target, 300, &mac, code)?;
+                        Ok(Value::String(code))
+                    }
+                    0x48 => {
+                        let target = val_to_string(&self.eval_expr(req(0)?)?);
+                        let code = val_to_string(&self.eval_expr(req(1)?)?);
+                        let mac = self.state.auth.otp_mac(&target, &code);
+                        let ok = self.state.db.verify_otp_hash(&target, &mac)?;
+                        Ok(Value::from(if ok { 1 } else { 0 }))
+                    }
+                    0x49 => {
+                        let secret = val_to_string(&self.eval_expr(req(0)?)?);
+                        let payload = val_to_string(&self.eval_expr(req(1)?)?);
+                        let sig = val_to_string(&self.eval_expr(req(2)?)?);
+                        let ok = verify_hmac_sha256(&secret, &payload, &sig);
+                        Ok(Value::from(if ok { 1 } else { 0 }))
+                    }
+                    0x4B => {
+                        let txt = val_to_string(&self.eval_expr(req(0)?)?);
+                        Ok(Value::String(self.state.auth.blind_index(&txt)))
+                    }
+                    0x60 => {
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        Ok(Value::from(ts))
+                    }
+                    0x61 => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        Ok(Value::from(if vals_equal(&a, &b) { 1 } else { 0 }))
+                    }
+                    0x62 => {
+                        let v = self.eval_expr(req(0)?)?;
+                        Ok(Value::from(if is_truthy(&v) { 1 } else { 0 }))
+                    }
+                    0x63 => {
+                        let mut s = String::new();
+                        for a in args {
+                            s.push_str(&val_to_string(&self.eval_expr(a)?));
+                        }
+                        Ok(Value::String(s))
+                    }
+                    0x64 => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        if is_float_val(&a) || is_float_val(&b) {
+                            Ok(serde_json::json!(val_to_f64(&a) + val_to_f64(&b)))
+                        } else {
+                            Ok(Value::from(val_to_i64(&a).saturating_add(val_to_i64(&b))))
+                        }
+                    }
+                    0x65 => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        if is_float_val(&a) || is_float_val(&b) {
+                            Ok(serde_json::json!(val_to_f64(&a) - val_to_f64(&b)))
+                        } else {
+                            Ok(Value::from(val_to_i64(&a).saturating_sub(val_to_i64(&b))))
+                        }
+                    }
+                    0x66 => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        if is_float_val(&a) || is_float_val(&b) {
+                            Ok(serde_json::json!(val_to_f64(&a) * val_to_f64(&b)))
+                        } else {
+                            Ok(Value::from(val_to_i64(&a).saturating_mul(val_to_i64(&b))))
+                        }
+                    }
+                    0x67 => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        if is_float_val(&a) || is_float_val(&b) {
+                            let bf = val_to_f64(&b);
+                            Ok(serde_json::json!(if bf == 0.0 { 0.0 } else { val_to_f64(&a) / bf }))
+                        } else {
+                            let bi = val_to_i64(&b);
+                            Ok(Value::from(if bi == 0 {
+                                0
+                            } else {
+                                val_to_i64(&a).checked_div(bi).unwrap_or(0)
+                            }))
+                        }
+                    }
+                    0x68 => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        Ok(Value::from(
+                            if cmp_num(&a, &b) == Some(std::cmp::Ordering::Greater) {
+                                1
+                            } else {
+                                0
+                            },
+                        ))
+                    }
+                    0x69 => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        Ok(Value::from(
+                            if cmp_num(&a, &b) == Some(std::cmp::Ordering::Less) {
+                                1
+                            } else {
+                                0
+                            },
+                        ))
+                    }
+                    0x6A => Ok(Value::from(
+                        if is_truthy(&self.eval_expr(req(0)?)?)
+                            && is_truthy(&self.eval_expr(req(1)?)?)
+                        {
+                            1
+                        } else {
+                            0
+                        },
+                    )),
+                    0x6B => Ok(Value::from(
+                        if is_truthy(&self.eval_expr(req(0)?)?)
+                            || is_truthy(&self.eval_expr(req(1)?)?)
+                        {
+                            1
+                        } else {
+                            0
+                        },
+                    )),
+                    0x6C => Ok(Value::from(if is_truthy(&self.eval_expr(req(0)?)?) {
+                        0
+                    } else {
+                        1
+                    })),
+                    0x6D => {
+                        let v = self.eval_expr(req(0)?)?;
+                        let len = match v {
+                            Value::Array(a) => a.len() as i64,
+                            Value::Object(m) => m.len() as i64,
+                            Value::String(s) => s.chars().count() as i64,
+                            _ => 0,
+                        };
+                        Ok(Value::from(len))
+                    }
+                    0x6E => {
+                        let s = val_to_string(&self.eval_expr(req(0)?)?);
+                        let sep = val_to_string(&self.eval_expr(req(1)?)?);
+                        let parts: Vec<Value> = s.split(&sep).map(|x| Value::String(x.to_string())).collect();
+                        Ok(Value::Array(parts))
+                    }
+                    0x6F => {
+                        let s = val_to_string(&self.eval_expr(req(0)?)?);
+                        let from = val_to_string(&self.eval_expr(req(1)?)?);
+                        let to = val_to_string(&self.eval_expr(req(2)?)?);
+                        Ok(Value::String(s.replace(&from, &to)))
+                    }
+                    0x79 => {
+                        let s = val_to_string(&self.eval_expr(req(0)?)?);
+                        let parsed = serde_json::from_str::<Value>(&s).unwrap_or(Value::Null);
+                        Ok(parsed)
+                    }
+                    0x7A => {
+                        let a = val_to_i64(&self.eval_expr(req(0)?)?);
+                        let b = val_to_i64(&self.eval_expr(req(1)?)?);
+                        Ok(Value::from(if b == 0 { 0 } else { a.checked_rem(b).unwrap_or(0) }))
+                    }
+                    0x7B => {
+                        let mut items = Vec::with_capacity(args.len());
+                        for a in args {
+                            items.push(self.eval_expr(a)?);
+                        }
+                        Ok(Value::Array(items))
+                    }
+                    0x7C => {
+                        let hay = self.eval_expr(req(0)?)?;
+                        let needle = self.eval_expr(req(1)?)?;
+                        let hit = match hay {
+                            Value::Array(arr) => arr.contains(&needle),
+                            Value::Object(map) => map.contains_key(&val_to_string(&needle)),
+                            _ => val_to_string(&hay).contains(&val_to_string(&needle)),
+                        };
+                        Ok(Value::from(if hit { 1 } else { 0 }))
+                    }
+                    0x7D => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        Ok(Value::from(if !vals_equal(&a, &b) { 1 } else { 0 }))
+                    }
+                    0x7E => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        Ok(Value::from(
+                            if matches!(
+                                cmp_num(&a, &b),
+                                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                            ) {
+                                1
+                            } else {
+                                0
+                            },
+                        ))
+                    }
+                    0x7F => {
+                        let a = self.eval_expr(req(0)?)?;
+                        let b = self.eval_expr(req(1)?)?;
+                        Ok(Value::from(
+                            if matches!(
+                                cmp_num(&a, &b),
+                                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                            ) {
+                                1
+                            } else {
+                                0
+                            },
+                        ))
+                    }
+                    other => Err(format!("Unsupported expr opcode 0x{:02X}", other)),
                 }
-                0x7E => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    Ok(Value::from(if val_to_f64(&a) >= val_to_f64(&b) { 1 } else { 0 }))
-                }
-                0x7F => {
-                    let a = self.eval_expr(&args[0])?;
-                    let b = self.eval_expr(&args[1])?;
-                    Ok(Value::from(if val_to_f64(&a) <= val_to_f64(&b) { 1 } else { 0 }))
-                }
-                other => Err(format!("Unsupported expr opcode 0x{:02X}", other)),
-            },
+            }
         }
     }
 
@@ -1188,8 +1349,10 @@ impl<'a> ExecCtx<'a> {
                 } else if let Some(reg_part) = key.strip_prefix('$') {
                     let mut parts = reg_part.split('.');
                     let num_s = parts.next().unwrap_or("");
-                    let r = num_s.parse::<usize>().unwrap_or(999);
-                    let mut cur = self.regs.get(&r).cloned().unwrap_or(Value::Null);
+                    let mut cur = match num_s.parse::<usize>().ok().filter(|&n| n <= 99) {
+                        Some(r) => self.regs.get(&r).cloned().unwrap_or(Value::Null),
+                        None => Value::Null,
+                    };
                     for seg in parts {
                         if seg == "length" {
                             cur = match &cur {
@@ -1392,13 +1555,23 @@ impl<'a> ExecCtx<'a> {
                 self.regs.insert(*reg, val);
             }
             Stmt::ArrayPush(reg, e) => {
+                const MAX_ARRAY_LEN: usize = 100_000;
                 let item = self.eval_expr(e)?;
-                let mut arr = match self.regs.get(reg) {
-                    Some(Value::Array(a)) => a.clone(),
-                    _ => Vec::new(),
-                };
-                arr.push(item);
-                self.regs.insert(*reg, Value::Array(arr));
+                match self.regs.entry(*reg) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        if let Value::Array(arr) = occ.get_mut() {
+                            if arr.len() >= MAX_ARRAY_LEN {
+                                return Err(format!("Array exceeded safe {}-item limit", MAX_ARRAY_LEN));
+                            }
+                            arr.push(item);
+                        } else {
+                            occ.insert(Value::Array(vec![item]));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(Value::Array(vec![item]));
+                    }
+                }
             }
             Stmt::IfElse {
                 cond,
@@ -1419,6 +1592,9 @@ impl<'a> ExecCtx<'a> {
             } => {
                 let list_val = self.regs.get(list_reg).cloned().unwrap_or(Value::Null);
                 if let Value::Array(items) = list_val {
+                    if items.len() > 100_000 {
+                        return Err("ForEach exceeded safe 100,000-iteration limit".into());
+                    }
                     for item in items {
                         self.regs.insert(*item_reg, item);
                         self.exec_stmts(body)?;
@@ -1580,6 +1756,7 @@ impl<'a> ExecCtx<'a> {
                 self.session_jti = jti;
                 self.session_token = Some(sid);
                 self.set_cookie = Some(cookie);
+                self.clear_site_data = false;
             }
             Stmt::ClearSession => {
                 if let Some(ref tok) = self.session_token {
@@ -1736,6 +1913,7 @@ impl<'a> ExecCtx<'a> {
                     || body_s.trim_start().to_ascii_lowercase().starts_with("<html");
 
                 let email_res = (|| -> Result<(), String> {
+                    validate_outbound_host(&host, port, self.state.config.allow_private_fetch)?;
                     let msg = Message::builder()
                         .from(from.parse().map_err(|e| format!("bad from: {}", e))?)
                         .to(to_s.parse().map_err(|e| format!("bad to: {}", e))?)
@@ -2042,6 +2220,112 @@ fn render_html_shell(
     )
 }
 
+fn cmp_num(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    if !is_float_val(a) && !is_float_val(b) {
+        let ai = a
+            .as_i64()
+            .or_else(|| a.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        let bi = b
+            .as_i64()
+            .or_else(|| b.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        if let (Some(x), Some(y)) = (ai, bi) {
+            return Some(x.cmp(&y));
+        }
+    }
+    val_to_f64(a).partial_cmp(&val_to_f64(b))
+}
+
+fn expr_uses_session(expr: &Expr) -> bool {
+    match expr {
+        Expr::SessionUser | Expr::SessionRole => true,
+        Expr::Call { args, .. } => args.iter().any(expr_uses_session),
+        Expr::Map(entries) => entries.iter().any(|(_, v)| expr_uses_session(v)),
+        _ => false,
+    }
+}
+
+fn stmts_use_session(stmts: &[Stmt], fns: &[crate::ir::UserFn], depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    for s in stmts {
+        let hit = match s {
+            Stmt::SetTitle(e)
+            | Stmt::Heading(_, e)
+            | Stmt::Text(e)
+            | Stmt::Link { label: e, .. }
+            | Stmt::CustomCss(e)
+            | Stmt::CustomHead(e)
+            | Stmt::CustomJs(e)
+            | Stmt::HttpStatus(_, e)
+            | Stmt::Message(e)
+            | Stmt::Assign(_, e)
+            | Stmt::ArrayPush(_, e)
+            | Stmt::ReturnVal(e)
+            | Stmt::ReturnJson(e)
+            | Stmt::RevokeUserSessions(e)
+            | Stmt::WsSend { msg: e, .. } => expr_uses_session(e),
+            Stmt::CustomHtml(e) => {
+                expr_uses_session(e)
+                    || matches!(e, Expr::HexStr(t) if t.contains("{{#1}}") || t.contains("{{#2}}"))
+            }
+            Stmt::Card { title, body } => {
+                expr_uses_session(title) || stmts_use_session(body, fns, depth + 1)
+            }
+            Stmt::SetHeader(a, b)
+            | Stmt::SetLang { lang: a, dir: b }
+            | Stmt::FileDownload { path: a, filename: b }
+            | Stmt::AuditLog(a, b)
+            | Stmt::SseEvent(a, b)
+            | Stmt::ReturnRaw { mime: a, body: b } => {
+                expr_uses_session(a) || expr_uses_session(b)
+            }
+            Stmt::SetSession(a, b) => {
+                expr_uses_session(a) || b.as_ref().is_some_and(expr_uses_session)
+            }
+            Stmt::DbInsert { fields, .. } => fields.iter().any(|(_, v)| expr_uses_session(v)),
+            Stmt::DbSelect { filter, .. }
+            | Stmt::DbCount { filter, .. }
+            | Stmt::DbDelete { filter, .. } => expr_uses_session(filter),
+            Stmt::DbUpdate { filter, updates, .. } => {
+                expr_uses_session(filter) || expr_uses_session(updates)
+            }
+            Stmt::ExtBridge { payload, .. } => expr_uses_session(payload),
+            Stmt::HttpFetch { url, headers, body, .. } => {
+                expr_uses_session(url) || expr_uses_session(headers) || expr_uses_session(body)
+            }
+            Stmt::SmtpSend { cfg, to, subject, body, .. } => {
+                expr_uses_session(cfg)
+                    || expr_uses_session(to)
+                    || expr_uses_session(subject)
+                    || expr_uses_session(body)
+            }
+            Stmt::IfElse { cond, then_branch, else_branch } => {
+                expr_uses_session(cond)
+                    || stmts_use_session(then_branch, fns, depth + 1)
+                    || stmts_use_session(else_branch, fns, depth + 1)
+            }
+            Stmt::ForEach { body, .. } => stmts_use_session(body, fns, depth + 1),
+            Stmt::WhileLoop { cond, body } => {
+                expr_uses_session(cond) || stmts_use_session(body, fns, depth + 1)
+            }
+            Stmt::Form { fields, .. } => stmts_use_session(fields, fns, depth + 1),
+            Stmt::CallFn { name, args, .. } => {
+                args.iter().any(expr_uses_session)
+                    || fns
+                        .iter()
+                        .find(|f| f.name == *name)
+                        .is_some_and(|f| stmts_use_session(&f.body, fns, depth + 1))
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_socket(
     mut socket: WebSocket,
@@ -2049,9 +2333,12 @@ async fn handle_ws_socket(
     route: Route,
     ws_path: String,
     base_params: HashMap<String, String>,
+    path_params: HashMap<String, String>,
     ws_headers: HashMap<String, String>,
     session_user: String,
     session_role: String,
+    session_jti: String,
+    session_token: Option<String>,
     is_https: bool,
     mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
@@ -2101,6 +2388,20 @@ async fn handle_ws_socket(
                         }
                         msg_timestamps.push_back(now);
 
+                        if let Some(ref sid) = session_token {
+                            let st_auth = Arc::clone(&state);
+                            let sid_cl = sid.clone();
+                            let still_valid = tokio::task::spawn_blocking(move || {
+                                st_auth.auth.verify_session(&sid_cl).is_some()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if !still_valid {
+                                let _ = socket.send(WsMsg::Close(None)).await;
+                                break;
+                            }
+                        }
+
                         let st = Arc::clone(&state);
                         let rt = route.clone();
                         let mut p = base_params.clone();
@@ -2110,8 +2411,13 @@ async fn handle_ws_socket(
                                 p.insert(k, val_to_string(&v));
                             }
                         }
+                        for (k, v) in &path_params {
+                            p.insert(k.clone(), v.clone());
+                        }
                         let su = session_user.clone();
                         let sr = session_role.clone();
+                        let sj = session_jti.clone();
+                        let stok = session_token.clone();
                         let wh = ws_headers.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             let mut ctx = ExecCtx {
@@ -2120,8 +2426,8 @@ async fn handle_ws_socket(
                                 req_headers: wh,
                                 session_user: su,
                                 session_role: sr,
-                                session_jti: String::new(),
-                                session_token: None,
+                                session_jti: sj,
+                                session_token: stok,
                                 is_https,
                                 regs: HashMap::new(),
                                 html_body: String::new(),
@@ -2164,12 +2470,44 @@ async fn handle_ws_socket(
                             }
                         }
                     }
+                    Some(Ok(WsMsg::Binary(bin))) => {
+                        if bin.len() > MAX_WS_MSG_BYTES {
+                            let _ = socket.send(WsMsg::Close(None)).await;
+                            break;
+                        }
+                        let now = std::time::Instant::now();
+                        while let Some(&front) = msg_timestamps.front() {
+                            if now.duration_since(front) > Duration::from_secs(10) {
+                                msg_timestamps.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        if msg_timestamps.len() >= WS_MAX_MSGS_PER_10S {
+                            let _ = socket.send(WsMsg::Close(None)).await;
+                            break;
+                        }
+                        msg_timestamps.push_back(now);
+                    }
                     Some(Ok(WsMsg::Close(_))) | None => break,
                     _ => {}
                 }
             }
             bcast_res = rx.recv() => {
                 if let Ok(msg) = bcast_res {
+                    if let Some(ref sid) = session_token {
+                        let st_auth = Arc::clone(&state);
+                        let sid_cl = sid.clone();
+                        let still_valid = tokio::task::spawn_blocking(move || {
+                            st_auth.auth.verify_session(&sid_cl).is_some()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !still_valid {
+                            let _ = socket.send(WsMsg::Close(None)).await;
+                            break;
+                        }
+                    }
                     if socket.send(WsMsg::Text(msg)).await.is_err() {
                         break;
                     }
@@ -2207,6 +2545,7 @@ async fn handle_axum_request(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let ip = client_ip(&hdrs, peer, state.config.trust_proxy);
+    let is_https = is_https_hdr(&hdrs, peer, state.config.trust_proxy);
     let csp_allow = state.config.csp_allow.clone();
     let cors_origin = state.config.cors_origin.clone();
 
@@ -2230,7 +2569,8 @@ async fn handle_axum_request(
         return r;
     }
 
-    let hit_get_limit = state.config.rate_get > 0
+    let hit_get_limit = !is_mutation
+        && state.config.rate_get > 0
         && !state.auth.check_rate_limit(&format!("g:{}", ip), state.config.rate_get, 60);
     let hit_post_limit = is_mutation
         && state.config.rate_post > 0
@@ -2248,7 +2588,7 @@ async fn handle_axum_request(
 
     // WebSocket upgrade check (⌘15)
     if let Some(ws) = ws_opt {
-        if !verify_same_origin(&hdrs) {
+        if !verify_same_origin(&hdrs, is_https) {
             let mut r = Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("403 Forbidden: Cross-Origin WebSocket blocked"))
@@ -2256,18 +2596,20 @@ async fn handle_axum_request(
             apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
             return r;
         }
-        if let Some((route, mut params)) = match_route(&state.app.routes, "WS", &url_str) {
+        if let Some((route, path_params)) = match_route(&state.app.routes, "WS", &url_str) {
+            let mut params = HashMap::new();
             if let Some((_, qs)) = url_str.split_once('?') {
                 for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
                     params.insert(k.into_owned(), v.into_owned());
                 }
             }
+            params.extend(path_params.clone());
             let cookies = parse_cookies(&hdrs);
             let sid_opt = cookies
                 .get("__Host-ailanm_sid")
                 .or_else(|| cookies.get("ailanm_sid"))
                 .cloned();
-            let claims_opt = match sid_opt {
+            let claims_opt = match sid_opt.clone() {
                 Some(sid) => {
                     let st_auth = Arc::clone(&state);
                     tokio::task::spawn_blocking(move || st_auth.auth.verify_session(&sid))
@@ -2277,9 +2619,18 @@ async fn handle_axum_request(
                 }
                 None => None,
             };
+            if stmts_use_session(&route.body, &state.app.fns, 0) && claims_opt.is_none() {
+                let mut r = Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Body::from("401 Unauthorized: Authenticated session required for WebSocket"))
+                    .unwrap();
+                apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+                return r;
+            }
             let session_user = claims_opt.as_ref().map(|c| c.sub.clone()).unwrap_or_default();
-            let session_role = claims_opt.map(|c| c.role).unwrap_or_default();
-            let is_https = is_https_hdr(&hdrs, peer, state.config.trust_proxy);
+            let session_role = claims_opt.as_ref().map(|c| c.role.clone()).unwrap_or_default();
+            let session_jti = claims_opt.map(|c| c.jti).unwrap_or_default();
+            let ws_session_token = if session_jti.is_empty() { None } else { sid_opt };
             let rt_clone = route.clone();
             let st_clone = Arc::clone(&state);
             let ws_path = url_str.split('?').next().unwrap_or("/").to_string();
@@ -2298,9 +2649,12 @@ async fn handle_axum_request(
                         rt_clone,
                         ws_path,
                         params,
+                        path_params,
                         ws_headers,
                         session_user,
                         session_role,
+                        session_jti,
+                        ws_session_token,
                         is_https,
                         sd_rx,
                     )
@@ -2351,7 +2705,7 @@ async fn handle_axum_request(
         }
     }
 
-    let (route, mut params) = match match_route(&state.app.routes, &method_str, &url_str) {
+    let (route, path_params) = match match_route(&state.app.routes, &method_str, &url_str) {
         Some((r, p)) => (r.clone(), p),
         None => {
             let mut r = Response::builder()
@@ -2363,6 +2717,7 @@ async fn handle_axum_request(
         }
     };
 
+    let mut params = HashMap::new();
     if let Some((_, qs)) = url_str.split_once('?') {
         for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
             params.insert(k.into_owned(), v.into_owned());
@@ -2377,7 +2732,7 @@ async fn handle_axum_request(
             && get_hdr(&hdrs, "origin")
                 .map(|o| cors_trimmed == "*" || o.trim().eq_ignore_ascii_case(cors_trimmed))
                 .unwrap_or(false);
-        if !cors_allowed && !verify_same_origin(&hdrs) {
+        if !cors_allowed && !verify_same_origin(&hdrs, is_https) {
             let mut r = Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("403 Forbidden: Cross-Origin request blocked"))
@@ -2408,6 +2763,9 @@ async fn handle_axum_request(
                 && method_str != "POST"
                 && !ct_lower.contains("application/x-www-form-urlencoded"))
         {
+            if ct_lower.starts_with("text/plain") {
+                is_form_post = true;
+            }
             if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&body_bytes) {
                 for (k, v) in obj {
                     params.insert(k, val_to_string(&v));
@@ -2476,15 +2834,6 @@ async fn handle_axum_request(
         }
     }
 
-    if !pending_upload_files.is_empty() {
-        let saved = persist_multipart_files(pending_upload_files, state.uploads_dir.as_deref());
-        for (k, v) in saved {
-            params.insert(k, v);
-        }
-    }
-
-    let is_https = is_https_hdr(&hdrs, peer, state.config.trust_proxy);
-
     let mut req_headers = HashMap::new();
     for (k, v) in hdrs.iter() {
         if let Ok(vs) = v.to_str() {
@@ -2494,6 +2843,18 @@ async fn handle_axum_request(
 
     let st_exec = Arc::clone(&state);
     let exec_res = tokio::task::spawn_blocking(move || {
+        let mut saved_upload_paths = Vec::new();
+        if !pending_upload_files.is_empty() {
+            let (saved, paths) =
+                persist_multipart_files(pending_upload_files, st_exec.uploads_dir.as_deref());
+            saved_upload_paths = paths;
+            for (k, v) in saved {
+                params.insert(k, v);
+            }
+        }
+        // Route path parameters always take precedence over query/body/upload keys.
+        params.extend(path_params);
+
         let session_user = claims_opt.as_ref().map(|c| c.sub.clone()).unwrap_or_default();
         let session_role = claims_opt.as_ref().map(|c| c.role.clone()).unwrap_or_default();
         let session_jti = claims_opt.map(|c| c.jti).unwrap_or_default();
@@ -2528,7 +2889,21 @@ async fn handle_axum_request(
             fn_return: None,
             call_depth: 0,
         };
-        ctx.exec_stmts(&route.body)?;
+        if let Err(e) = ctx.exec_stmts(&route.body) {
+            for p in &saved_upload_paths {
+                let _ = fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        if ctx
+            .status_override
+            .as_ref()
+            .is_some_and(|(code, _)| *code >= 400)
+        {
+            for p in &saved_upload_paths {
+                let _ = fs::remove_file(p);
+            }
+        }
         Ok::<_, String>((
             ctx.title,
             ctx.layout,
@@ -2594,28 +2969,36 @@ async fn handle_axum_request(
     let nonce = AuthEngine::issue_csp_nonce();
     let mut resp = if let Some((fpath, fname)) = file_download {
         let safe_name = fname.replace(['"', '/', '\\', '\r', '\n'], "_");
-        let trimmed = fpath.trim_start_matches('/');
-        let mut data_opt = None;
-        for (base_opt, prefix) in [
-            (state.uploads_dir.as_deref(), "uploads/"),
-            (state.assets_dir.as_deref(), "assets/"),
-        ] {
-            if let Some(base) = base_opt {
-                if let Ok(b_canon) = fs::canonicalize(base) {
-                    let rel = trimmed.strip_prefix(prefix).unwrap_or(trimmed);
-                    if let Ok(t_canon) = fs::canonicalize(b_canon.join(rel)) {
-                        if t_canon.starts_with(&b_canon) && t_canon.is_file() {
-                            if let Ok(bytes) = fs::read(t_canon) {
-                                data_opt = Some(bytes);
-                                break;
+        let uploads_dir = state.uploads_dir.clone();
+        let assets_dir = state.assets_dir.clone();
+        let dl_res = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, StatusCode> {
+            const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+            let trimmed = fpath.trim_start_matches('/');
+            for (base_opt, prefix) in [
+                (uploads_dir.as_deref(), "uploads/"),
+                (assets_dir.as_deref(), "assets/"),
+            ] {
+                if let Some(base) = base_opt {
+                    if let Ok(b_canon) = fs::canonicalize(base) {
+                        let rel = trimmed.strip_prefix(prefix).unwrap_or(trimmed);
+                        if let Ok(t_canon) = fs::canonicalize(b_canon.join(rel)) {
+                            if t_canon.starts_with(&b_canon) && t_canon.is_file() {
+                                if fs::metadata(&t_canon).is_ok_and(|meta| meta.len() > MAX_DOWNLOAD_BYTES) {
+                                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                                }
+                                if let Ok(bytes) = fs::read(t_canon) {
+                                    return Ok(Some(bytes));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        match data_opt {
-            Some(bytes) => {
+            Ok(None)
+        })
+        .await;
+        match dl_res {
+            Ok(Ok(Some(bytes))) => {
                 let mut r = Response::builder()
                     .status(StatusCode::OK)
                     .body(Body::from(bytes))
@@ -2629,7 +3012,15 @@ async fn handle_axum_request(
                 apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
                 r
             }
-            None => {
+            Ok(Err(code)) => {
+                let mut r = Response::builder()
+                    .status(code)
+                    .body(Body::from("413 File Too Large"))
+                    .unwrap();
+                apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+                r
+            }
+            _ => {
                 let mut r = Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .body(Body::from("404 File Not Found"))
@@ -2696,6 +3087,10 @@ async fn handle_axum_request(
             .unwrap();
         add_hdr_resp(&mut r, "Content-Type", safe_mime);
         apply_common_security_headers(&mut r, None, false, &csp_allow, &cors_origin);
+        let lower_mime = safe_mime.to_ascii_lowercase();
+        if lower_mime.contains("html") || lower_mime.contains("svg") || lower_mime.contains("xhtml") {
+            add_hdr_resp(&mut r, "Content-Security-Policy", "default-src 'none'; sandbox");
+        }
         r
     } else if let Some(jv) = json_resp {
         let mut r = Response::builder()
@@ -3187,24 +3582,31 @@ mod tests {
         let mut hdrs = HeaderMap::new();
         hdrs.insert("host", "example.com".parse().unwrap());
         hdrs.insert("sec-fetch-site", "cross-site".parse().unwrap());
-        assert!(!verify_same_origin(&hdrs));
+        assert!(!verify_same_origin(&hdrs, false));
 
         let mut hdrs2 = HeaderMap::new();
         hdrs2.insert("host", "example.com".parse().unwrap());
         hdrs2.insert("origin", "https://evil.com".parse().unwrap());
-        assert!(!verify_same_origin(&hdrs2));
+        assert!(!verify_same_origin(&hdrs2, true));
 
         let mut hdrs3 = HeaderMap::new();
         hdrs3.insert("host", "example.com".parse().unwrap());
         hdrs3.insert("origin", "https://example.com".parse().unwrap());
-        assert!(verify_same_origin(&hdrs3));
+        assert!(verify_same_origin(&hdrs3, true));
+
+        // Downgraded http:// Origin must be rejected on an HTTPS endpoint
+        let mut hdrs_downgrade = HeaderMap::new();
+        hdrs_downgrade.insert("host", "example.com".parse().unwrap());
+        hdrs_downgrade.insert("origin", "http://example.com".parse().unwrap());
+        assert!(!verify_same_origin(&hdrs_downgrade, true));
+        assert!(verify_same_origin(&hdrs_downgrade, false));
 
         // Chromium sends Origin: null on form POST under no-referrer while Sec-Fetch-Site is same-origin
         let mut hdrs4 = HeaderMap::new();
         hdrs4.insert("host", "example.com".parse().unwrap());
         hdrs4.insert("origin", "null".parse().unwrap());
         hdrs4.insert("sec-fetch-site", "same-origin".parse().unwrap());
-        assert!(verify_same_origin(&hdrs4));
+        assert!(verify_same_origin(&hdrs4, true));
     }
 
     #[test]
@@ -3500,6 +3902,7 @@ mod tests {
             assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
             assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
             let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            assert!(body.contains("<button type=\"submit\""), "submit button must be rendered");
             let anon_csrf = extract_csrf(&body);
 
             // 2. POST /login without CSRF -> 403

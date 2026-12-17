@@ -370,12 +370,24 @@ pub fn derive_session_wrap_key(secret_str: &str) -> Result<Zeroizing<[u8; 32]>, 
     )))
 }
 
+#[allow(dead_code)]
 pub fn wrap_secret_with_key(wrap_key: &[u8; 32], secret: &[u8]) -> Result<String, CryptoError> {
+    wrap_secret_with_aad(wrap_key, secret, b"")
+}
+
+pub fn wrap_secret_with_aad(
+    wrap_key: &[u8; 32],
+    secret: &[u8],
+    aad: &[u8],
+) -> Result<String, CryptoError> {
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
     let cipher = XChaCha20Poly1305::new(wrap_key.into());
     let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), secret)
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload { msg: secret, aad },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)?;
     Ok(format!("{}:{}", hex::encode(nonce), hex::encode(ct)))
 }
@@ -383,6 +395,14 @@ pub fn wrap_secret_with_key(wrap_key: &[u8; 32], secret: &[u8]) -> Result<String
 pub fn unwrap_secret_with_key(
     wrap_key: &[u8; 32],
     sealed: &str,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    unwrap_secret_with_aad(wrap_key, sealed, b"")
+}
+
+pub fn unwrap_secret_with_aad(
+    wrap_key: &[u8; 32],
+    sealed: &str,
+    aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     let (nonce_hex, ct_hex) = sealed
         .trim()
@@ -395,7 +415,13 @@ pub fn unwrap_secret_with_key(
     }
     let cipher = XChaCha20Poly1305::new(wrap_key.into());
     let pt = cipher
-        .decrypt(XNonce::from_slice(&nonce), ct.as_slice())
+        .decrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: ct.as_slice(),
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)?;
     Ok(Zeroizing::new(pt))
 }

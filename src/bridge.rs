@@ -65,8 +65,9 @@ impl BridgeRegistry {
         });
 
         let stdout_handle = child.stdout.take().map(|mut out| {
-            std::thread::spawn(move || -> Vec<u8> {
+            std::thread::spawn(move || -> (Vec<u8>, bool) {
                 let mut buf = Vec::new();
+                let mut truncated = false;
                 let mut chunk = [0u8; 8192];
                 while let Ok(n) = out.read(&mut chunk) {
                     if n == 0 {
@@ -74,10 +75,16 @@ impl BridgeRegistry {
                     }
                     let rem = BRIDGE_MAX_OUTPUT_BYTES.saturating_sub(buf.len());
                     if rem > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(rem)]);
+                        let take = n.min(rem);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if n > take {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
                     }
                 }
-                buf
+                (buf, truncated)
             })
         });
 
@@ -137,7 +144,7 @@ impl BridgeRegistry {
         if let Some(h) = stdin_handle {
             let _ = h.join();
         }
-        let stdout_bytes = stdout_handle
+        let (stdout_bytes, stdout_truncated) = stdout_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
         let stderr_bytes = stderr_handle
@@ -147,6 +154,13 @@ impl BridgeRegistry {
         if !status.success() {
             let err_txt = String::from_utf8_lossy(&stderr_bytes);
             return Err(format!("Bridge '{}' failed: {}", name, err_txt.trim()));
+        }
+
+        if stdout_truncated {
+            return Err(format!(
+                "Bridge '{}' output exceeded {} byte limit",
+                name, BRIDGE_MAX_OUTPUT_BYTES
+            ));
         }
 
         let out_str = String::from_utf8_lossy(&stdout_bytes).trim().to_string();

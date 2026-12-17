@@ -336,6 +336,7 @@ pub fn generate_build_permutation() -> ([u8; 32], Vec<u8>) {
         let limit = u32::MAX - (u32::MAX % bound);
         let j = loop {
             if pos + 4 > buf.len() {
+                xof.fill(&mut buf);
                 pos = 0;
             }
             let r = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
@@ -640,17 +641,19 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
             .trim()
             .strip_prefix('$')
             .and_then(|x| x.parse::<usize>().ok())
+            .filter(|&r| r <= 99)
             .ok_or(IrError {
                 code: "ERR_OP_2G",
-                detail: "first arg of ⌘2G must be $N".into(),
+                detail: "first arg of ⌘2G must be $0..$99".into(),
             })?;
         let item_reg = args[1]
             .trim()
             .strip_prefix('$')
             .and_then(|x| x.parse::<usize>().ok())
+            .filter(|&r| r <= 99)
             .ok_or(IrError {
                 code: "ERR_OP_2G",
-                detail: "second arg of ⌘2G must be $N".into(),
+                detail: "second arg of ⌘2G must be $0..$99".into(),
             })?;
         let tail = rest[close_p + 1..].trim();
         let block = tail
@@ -783,9 +786,10 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
             .trim()
             .strip_prefix('$')
             .and_then(|x| x.parse::<usize>().ok())
+            .filter(|&r| r <= 99)
             .ok_or(IrError {
                 code: "ERR_OP_82",
-                detail: "first arg of ⌘82 must be $N".into(),
+                detail: "first arg of ⌘82 must be $0..$99".into(),
             })?;
         return Ok(Stmt::ArrayPush(reg, parse_expr(args[1])?));
     }
@@ -844,7 +848,7 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
                 detail: "⌘2A fields must be in [...]".into(),
             })?;
         let mut fields = Vec::new();
-        for f in split_top_level(fields_str, ',') {
+        for f in split_top_level_multi(fields_str, &[',', ';']) {
             let f = f.trim();
             if !f.is_empty() {
                 fields.push(parse_stmt(f)?);
@@ -864,10 +868,20 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
                 detail: "⌘2B(hex_name, hex_label, req_0_1) requires 3 args".into(),
             });
         }
+        let required = match args[2].trim() {
+            "0" => false,
+            "1" => true,
+            other => {
+                return Err(IrError {
+                    code: "ERR_OP_2B",
+                    detail: format!("⌘2B req flag must be 0 or 1, got '{}'", other),
+                });
+            }
+        };
         return Ok(Stmt::Input {
             name: decode_hex_utf8(args[0])?,
             label: decode_hex_utf8(args[1])?,
-            required: args[2].trim() == "1",
+            required,
             multiline: false,
             password: false,
         });
@@ -880,10 +894,20 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
                 detail: "⌘2C(hex_name, hex_label, req_0_1) requires 3 args".into(),
             });
         }
+        let required = match args[2].trim() {
+            "0" => false,
+            "1" => true,
+            other => {
+                return Err(IrError {
+                    code: "ERR_OP_2C",
+                    detail: format!("⌘2C req flag must be 0 or 1, got '{}'", other),
+                });
+            }
+        };
         return Ok(Stmt::Input {
             name: decode_hex_utf8(args[0])?,
             label: decode_hex_utf8(args[1])?,
-            required: args[2].trim() == "1",
+            required,
             multiline: true,
             password: false,
         });
@@ -896,10 +920,20 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
                 detail: "⌘26(hex_name, hex_label, req_0_1) requires 3 args".into(),
             });
         }
+        let required = match args[2].trim() {
+            "0" => false,
+            "1" => true,
+            other => {
+                return Err(IrError {
+                    code: "ERR_OP_26",
+                    detail: format!("⌘26 req flag must be 0 or 1, got '{}'", other),
+                });
+            }
+        };
         return Ok(Stmt::Input {
             name: decode_hex_utf8(args[0])?,
             label: decode_hex_utf8(args[1])?,
-            required: args[2].trim() == "1",
+            required,
             multiline: false,
             password: true,
         });
@@ -912,7 +946,10 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
                 detail: "⌘2D(hex_label, style) requires 2 args".into(),
             });
         }
-        let style = args[1].trim().parse::<u8>().unwrap_or(1);
+        let style = args[1].trim().parse::<u8>().map_err(|_| IrError {
+            code: "ERR_OP_2D",
+            detail: "⌘2D style must be u8".into(),
+        })?;
         return Ok(Stmt::Button {
             label: decode_hex_utf8(args[0])?,
             style,
@@ -1010,10 +1047,15 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
             code: "ERR_ASSIGN",
             detail: "expected '=' after register $N".into(),
         })?;
-        let reg: usize = rest[..eq].trim().parse().map_err(|_| IrError {
-            code: "ERR_REG",
-            detail: "register must be $0..$99".into(),
-        })?;
+        let reg: usize = rest[..eq]
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&r| r <= 99)
+            .ok_or(IrError {
+                code: "ERR_REG",
+                detail: "register must be $0..$99".into(),
+            })?;
         let rhs = rest[eq + 1..].trim();
         if let Some(inner) = strip_call(rhs, "⌘50")? {
             let args = split_top_level(inner, ',');
@@ -1128,10 +1170,14 @@ fn parse_expr(raw: &str) -> Result<Expr, IrError> {
     }
     if let Some(reg_s) = s.strip_prefix('$') {
         if let Some((num_s, rest_path)) = reg_s.split_once('.') {
-            let r = num_s.parse::<usize>().map_err(|_| IrError {
-                code: "ERR_REG",
-                detail: format!("bad register: {}", s),
-            })?;
+            let r = num_s
+                .parse::<usize>()
+                .ok()
+                .filter(|&r| r <= 99)
+                .ok_or_else(|| IrError {
+                    code: "ERR_REG",
+                    detail: format!("bad register (expected $0..$99): {}", s),
+                })?;
             let mut path = Vec::new();
             for seg in rest_path.split('.') {
                 if seg == "length" || (!seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit())) {
@@ -1142,10 +1188,14 @@ fn parse_expr(raw: &str) -> Result<Expr, IrError> {
             }
             return Ok(Expr::RegField(r, path));
         }
-        let r = reg_s.parse::<usize>().map_err(|_| IrError {
-            code: "ERR_REG",
-            detail: format!("bad register: {}", s),
-        })?;
+        let r = reg_s
+            .parse::<usize>()
+            .ok()
+            .filter(|&r| r <= 99)
+            .ok_or_else(|| IrError {
+                code: "ERR_REG",
+                detail: format!("bad register (expected $0..$99): {}", s),
+            })?;
         return Ok(Expr::Reg(r));
     }
     if let Some(field_hex) = s.strip_prefix("#0.") {
@@ -1461,7 +1511,10 @@ fn parse_expr(raw: &str) -> Result<Expr, IrError> {
 fn strip_call<'a>(s: &'a str, prefix: &str) -> Result<Option<&'a str>, IrError> {
     if let Some(after) = s.strip_prefix(prefix) {
         let after = after.trim();
-        if let Some(inner) = after.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        if let Some(inner) = after.strip_prefix('(').and_then(|after_open| {
+            let close_pos = find_matching(after_open, '(', ')')?;
+            (close_pos == after_open.len() - 1).then_some(&after_open[..close_pos])
+        }) {
             return Ok(Some(inner));
         }
     }
@@ -1821,6 +1874,8 @@ Server Customization Flags (all secure-by-default):
   --pid-file <path>       (zero-downtime handover PID file; default: <input>.pid)
   --no-pid-file           (disable automatic PID handover)
   --no-reuse-port         (disable Unix SO_REUSEPORT; ON by default for rolling restarts)
+  --daemon | -d           (detach into background with readiness check)
+  --log-file <path>       (daemon log file path; default: <input>.log)
   --token-stdin | --token-file <path> | --token-env <var>  (non-interactive secret boot)
   (WebSocket ⌘15 limits: 64 KB max message, 60 msgs / 10s, 60s idle ping)
 
