@@ -1,6 +1,6 @@
 [package]
 name = "ailanm"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "AILanm — AI-Native Zero-Human-Readable Web Programming Language, Cryptographic Sealer & Runtime"
 license = "MIT OR Apache-2.0"

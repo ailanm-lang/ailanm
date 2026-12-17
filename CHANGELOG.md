@@ -2,6 +2,14 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [Unreleased] (targeting v0.1.3 / v0.2.0)
+
+### Security & Reliability
+- **Per-Session CSRF Binding (`src/runtime.rs`, `src/auth.rs`):** CSRF tokens for authenticated users are now bound to the session `jti` (unique token ID) rather than only `sub`, isolating CSRF tokens per login session.
+- **Non-Linux PID Handover Guard (`src/runtime.rs`):** On Unix systems without `/proc`, `handover_pid_file` now checks `ps -p <pid> -o comm=` before sending `SIGTERM`, preventing accidental signals to recycled PIDs.
+- **CI Security Audit (`.github/workflows/ci.yml`):** Added `rustsec/audit-check` job to monitor dependency advisories on every push/PR.
+- **Crate Version:** Bumped `Cargo.toml` to `0.1.3` (untagged on `main` ahead of the next batched release).
+
 ## [v0.1.2] — 2026-12-17
 
 ### Security & Cryptography Hardening (Breaking Wire/Schema Update)

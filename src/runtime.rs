@@ -824,6 +824,7 @@ struct ExecCtx<'a> {
     req_headers: HashMap<String, String>,
     session_user: String,
     session_role: String,
+    session_jti: String,
     session_token: Option<String>,
     is_https: bool,
     regs: HashMap<usize, Value>,
@@ -1176,8 +1177,8 @@ impl<'a> ExecCtx<'a> {
             if let Some(end) = after.find("}}") {
                 let key = after[..end].trim();
                 let val_str = if key == "_csrf" {
-                    let sub_opt = (!self.session_user.is_empty()).then_some(self.session_user.as_str());
-                    self.state.auth.issue_csrf_for(sub_opt)
+                    let scope_opt = (!self.session_jti.is_empty()).then_some(self.session_jti.as_str());
+                    self.state.auth.issue_csrf_for(scope_opt)
                 } else if key == "#1" {
                     esc_if(xss, &self.session_user)
                 } else if key == "#2" {
@@ -1302,8 +1303,8 @@ impl<'a> ExecCtx<'a> {
                     m
                 ));
                 if *method == 1 && self.state.app.csrf {
-                    let sub_opt = (!self.session_user.is_empty()).then_some(self.session_user.as_str());
-                    let csrf = self.state.auth.issue_csrf_for(sub_opt);
+                    let scope_opt = (!self.session_jti.is_empty()).then_some(self.session_jti.as_str());
+                    let csrf = self.state.auth.issue_csrf_for(scope_opt);
                     self.html_body.push_str(&format!(
                         "<input type=\"hidden\" name=\"_csrf\" value=\"{}\">",
                         csrf
@@ -1485,6 +1486,7 @@ impl<'a> ExecCtx<'a> {
                     req_headers: self.req_headers.clone(),
                     session_user: self.session_user.clone(),
                     session_role: self.session_role.clone(),
+                    session_jti: self.session_jti.clone(),
                     session_token: self.session_token.clone(),
                     is_https: self.is_https,
                     regs: fn_regs,
@@ -2106,6 +2108,7 @@ async fn handle_ws_socket(
                                 req_headers: wh,
                                 session_user: su,
                                 session_role: sr,
+                                session_jti: String::new(),
                                 session_token: None,
                                 is_https,
                                 regs: HashMap::new(),
@@ -2450,8 +2453,8 @@ async fn handle_axum_request(
             .map(|s| s.as_str())
             .or_else(|| get_hdr(&hdrs, "x-csrf-token"))
             .unwrap_or("");
-        let csrf_sub = claims_opt.as_ref().map(|c| c.sub.as_str());
-        if !state.auth.verify_csrf_for(tok, csrf_sub) {
+        let csrf_scope = claims_opt.as_ref().map(|c| c.jti.as_str());
+        if !state.auth.verify_csrf_for(tok, csrf_scope) {
             let mut r = Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("403 Forbidden: Invalid or missing CSRF token"))
@@ -2480,13 +2483,15 @@ async fn handle_axum_request(
     let st_exec = Arc::clone(&state);
     let exec_res = tokio::task::spawn_blocking(move || {
         let session_user = claims_opt.as_ref().map(|c| c.sub.clone()).unwrap_or_default();
-        let session_role = claims_opt.map(|c| c.role).unwrap_or_default();
+        let session_role = claims_opt.as_ref().map(|c| c.role.clone()).unwrap_or_default();
+        let session_jti = claims_opt.map(|c| c.jti).unwrap_or_default();
         let mut ctx = ExecCtx {
             state: &st_exec,
             params,
             req_headers,
             session_user,
             session_role,
+            session_jti,
             session_token,
             is_https,
             regs: HashMap::new(),
@@ -2822,7 +2827,25 @@ fn handover_pid_file(pid_path: &Path) -> Result<(), String> {
                             .map(|sc| ct == sc || sc.starts_with(ct))
                             .unwrap_or(false)
                 }
-                Err(_) => true, // non-Linux Unix without /proc or already exited
+                Err(_) if Path::new("/proc").exists() => false,
+                Err(_) => std::process::Command::new("ps")
+                    .args(["-p", &prev.to_string(), "-o", "comm="])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        let out = String::from_utf8_lossy(&o.stdout);
+                        let cmd_name = Path::new(out.trim())
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(out.trim());
+                        cmd_name.starts_with("ailanm")
+                            || self_comm
+                                .as_deref()
+                                .map(|sc| cmd_name == sc || sc.starts_with(cmd_name))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false),
             };
             if is_ailanm {
                 match std::process::Command::new("kill")
@@ -2932,6 +2955,7 @@ pub fn serve(state: RuntimeState, addr: &str) -> Result<(), String> {
                                     req_headers: HashMap::new(),
                                     session_user: format!("cron:{}", idx),
                                     session_role: "system".into(),
+                                    session_jti: String::new(),
                                     session_token: None,
                                     is_https: true,
                                     regs: HashMap::new(),
@@ -3047,6 +3071,7 @@ pub fn dry_run_test(app: AppProgram) -> Result<Vec<(String, String, u16)>, Strin
             req_headers: HashMap::new(),
             session_user: String::new(),
             session_role: String::new(),
+            session_jti: String::new(),
             session_token: None,
             is_https: true,
             regs: HashMap::new(),
@@ -3203,6 +3228,7 @@ mod tests {
             req_headers: HashMap::new(),
             session_user: "u1".into(),
             session_role: "user".into(),
+            session_jti: String::new(),
             session_token: Some(sid.clone()),
             is_https: true,
             regs: HashMap::new(),
@@ -3298,6 +3324,7 @@ mod tests {
                 req_headers: HashMap::new(),
                 session_user: String::new(),
                 session_role: String::new(),
+                session_jti: String::new(),
                 session_token: None,
                 is_https: true,
                 regs: HashMap::new(),
