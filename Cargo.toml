@@ -34,7 +34,7 @@ x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
 socket2 = "0.6"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["mm", "process"] }
 
 [dev-dependencies]
