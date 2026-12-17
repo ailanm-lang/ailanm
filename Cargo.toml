@@ -35,7 +35,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 socket2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["mm", "process"] }
+rustix = { version = "1.1", features = ["mm", "process", "stdio"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

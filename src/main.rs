@@ -239,6 +239,47 @@ enum Commands {
     },
 }
 
+fn read_stdin_line_zeroized() -> Result<Zeroizing<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = Zeroizing::new(Vec::with_capacity(128));
+        let mut b = Zeroizing::new([0u8; 1]);
+        loop {
+            match rustix::io::read(rustix::stdio::stdin(), &mut *b) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    if b[0] != b'\r' && buf.len() < 4096 {
+                        buf.push(b[0]);
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(format!("[ERROR] Failed to read token from stdin: {}", e)),
+            }
+        }
+        let s = String::from_utf8(std::mem::take(&mut *buf))
+            .map_err(|e| format!("[ERROR] Token stdin is not valid UTF-8: {}", e))?;
+        let mut z = Zeroizing::new(s);
+        let trimmed_len = z.trim().len();
+        let leading = z.len() - z.trim_start().len();
+        if leading > 0 {
+            z.drain(..leading);
+        }
+        z.truncate(trimmed_len);
+        Ok(z)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut s = Zeroizing::new(String::new());
+        io::stdin()
+            .read_line(&mut s)
+            .map_err(|e| format!("[ERROR] Failed to read token from stdin: {}", e))?;
+        Ok(Zeroizing::new(s.trim().to_string()))
+    }
+}
+
 fn read_secret_from_flags(
     token_stdin: bool,
     token_file: &Option<PathBuf>,
@@ -258,11 +299,7 @@ fn read_secret_from_flags(
         );
         Ok(Zeroizing::new(s.trim().to_string()))
     } else if token_stdin {
-        let mut s = Zeroizing::new(String::new());
-        io::stdin()
-            .read_line(&mut s)
-            .map_err(|e| format!("[ERROR] Failed to read token from stdin: {}", e))?;
-        Ok(Zeroizing::new(s.trim().to_string()))
+        read_stdin_line_zeroized()
     } else {
         read_secret(prompt).map_err(|e| format!("[ERROR] Failed to read token: {}", e))
     }
@@ -273,9 +310,7 @@ fn read_secret(prompt: &str) -> io::Result<Zeroizing<String>> {
         let s = rpassword::prompt_password(prompt)?;
         Ok(Zeroizing::new(s))
     } else {
-        let mut buf = Zeroizing::new(String::new());
-        io::stdin().read_line(&mut buf)?;
-        Ok(Zeroizing::new(buf.trim().to_string()))
+        read_stdin_line_zeroized().map_err(io::Error::other)
     }
 }
 
