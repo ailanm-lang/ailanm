@@ -2,6 +2,12 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.1.5] — 2026-12-17
+
+### Security
+- **Zero-Residue Stdin Secret Reading (`src/main.rs`):** Replaced `std::io::stdin().read_line()` with unbuffered `rustix::io::read()` into a `Zeroizing` buffer on Linux (`read_stdin_line_zeroized`) and in-place trimming, preventing `std::io::stdin`'s internal 8 KB `BufReader` from retaining a copy of `--token-stdin` secrets in RAM after unsealing. Verified on live Linux VPS via `/proc/<pid>/mem` (`0` key matches, `VmLck` active).
+- **Installer Root/Non-Root Auto-Detection (`install.sh`):** Automatically installs to `/usr/local/bin` when run as `root` (`id -u = 0`) and `~/.local/bin` for non-root users (overridable via `AILANM_INSTALL_DIR`).
+
 ## [v0.1.4] — 2026-12-17
 
 ### Security & Hardening
