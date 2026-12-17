@@ -167,6 +167,7 @@ enum Commands {
         token_env: Option<String>,
     },
     /// Unseal a .aiw file into RAM (zeroizing the Master Token immediately) and start the web server
+    #[command(after_help = "Examples:\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --db data.db --daemon\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --db data.db")]
     Serve {
         /// Sealed .aiw application file
         input: PathBuf,
@@ -236,6 +237,12 @@ enum Commands {
         /// Deprecated alias (SO_REUSEPORT is already ON by default)
         #[arg(long, hide = true, default_value_t = false)]
         reuse_port: bool,
+        /// Run server in the background (Zero-Disk-Secret: prompts for token once, unseals, zeroizes & detaches)
+        #[arg(short = 'd', long, default_value_t = false)]
+        daemon: bool,
+        /// Log file path when using --daemon (default: <input>.log)
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
 }
 
@@ -311,6 +318,148 @@ fn read_secret(prompt: &str) -> io::Result<Zeroizing<String>> {
         Ok(Zeroizing::new(s))
     } else {
         read_stdin_line_zeroized().map_err(io::Error::other)
+    }
+}
+
+fn build_daemon_child_args<I, S>(args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for raw in args {
+        let os: std::ffi::OsString = raw.into();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let s = os.to_string_lossy();
+        if s == "--daemon" || s == "-d" || s == "--token-stdin" {
+            continue;
+        }
+        if s == "--token-file" || s == "--token-env" || s == "--log-file" {
+            skip_next = true;
+            continue;
+        }
+        if s.starts_with("--token-file=")
+            || s.starts_with("--token-env=")
+            || s.starts_with("--log-file=")
+        {
+            continue;
+        }
+        out.push(os);
+    }
+    out.push(std::ffi::OsString::from("--token-stdin"));
+    out
+}
+
+fn spawn_daemon_serve(
+    input: &std::path::Path,
+    log_file: Option<PathBuf>,
+    token_stdin: bool,
+    token_file: &Option<PathBuf>,
+    token_env: &Option<String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let aiw = fs::read_to_string(input)
+        .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+    let token = read_secret_from_flags(
+        token_stdin,
+        token_file,
+        token_env,
+        "Enter 256-bit Master Token (or Seal SK): ",
+    )?;
+    // Verify token immediately in parent before detaching so wrong keys fail fast.
+    let _ = crypto::unseal_aiw_auto(&aiw, &token)
+        .map_err(|e| format!("[ERROR] {}", e))?;
+
+    let log_path = log_file.unwrap_or_else(|| input.with_extension("log"));
+    let start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let log_out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("[ERROR] Failed to open log file {}: {}", log_path.display(), e))?;
+    let log_err = log_out
+        .try_clone()
+        .map_err(|e| format!("[ERROR] Failed to clone log file handle: {}", e))?;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("[ERROR] Failed to locate current executable: {}", e))?;
+    let child_args = build_daemon_child_args(std::env::args_os().skip(1));
+
+    let mut cmd = Command::new(exe);
+    cmd.args(&child_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("[ERROR] Failed to spawn daemon: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(token.as_bytes());
+        let _ = stdin.write_all(b"\n");
+        let _ = stdin.flush();
+    }
+    drop(token);
+
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let tail = fs::read(&log_path)
+                    .ok()
+                    .and_then(|b| {
+                        let off = (start_offset as usize).min(b.len());
+                        String::from_utf8(b[off..].to_vec()).ok()
+                    })
+                    .unwrap_or_default();
+                let detail = tail.trim();
+                return Err(if detail.is_empty() {
+                    format!("[ERROR] Daemon exited early with status {}", st)
+                } else {
+                    format!("[ERROR] Daemon exited early ({}):\n{}", st, detail)
+                });
+            }
+            Ok(None) => {
+                if let Ok(b) = fs::read(&log_path) {
+                    let off = (start_offset as usize).min(b.len());
+                    if let Ok(txt) = std::str::from_utf8(&b[off..]) {
+                        if txt.contains("listening on http://") {
+                            println!(
+                                "[OK] AILanm daemon started (PID {}, log: {}).",
+                                pid,
+                                log_path.display()
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    println!(
+                        "[OK] AILanm daemon started (PID {}, log: {}).",
+                        pid,
+                        log_path.display()
+                    );
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(format!("[ERROR] Failed waiting on daemon: {}", e));
+            }
+        }
     }
 }
 
@@ -816,12 +965,23 @@ fn run() -> Result<(), String> {
             no_pid_file,
             no_reuse_port,
             reuse_port: _reuse_port,
+            daemon,
+            log_file,
         } => {
             if session_ttl <= 0 {
                 return Err("[ERROR] --session-ttl must be > 0".into());
             }
             if max_body_mb == 0 {
                 return Err("[ERROR] --max-body-mb must be > 0".into());
+            }
+            if daemon {
+                return spawn_daemon_serve(
+                    &input,
+                    log_file,
+                    token_stdin,
+                    &token_file,
+                    &token_env,
+                );
             }
             let aiw = fs::read_to_string(&input)
                 .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
@@ -907,4 +1067,30 @@ fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_child_args_strip_daemon_and_token_sources() {
+        let out = build_daemon_child_args([
+            "serve",
+            "app.aiw",
+            "--addr",
+            "127.0.0.1:8093",
+            "--daemon",
+            "--log-file",
+            "/tmp/srv.log",
+            "--token-file=/etc/sk",
+            "--token-env",
+            "MY_TOK",
+        ]);
+        let strs: Vec<String> = out.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            strs,
+            vec!["serve", "app.aiw", "--addr", "127.0.0.1:8093", "--token-stdin"]
+        );
+    }
 }

@@ -2,6 +2,12 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.1.6] — 2026-12-17
+
+### Features & UX
+- **Native `--daemon` (`-d`) & `--log-file` (`src/main.rs`):** `ailanm serve --daemon` prompts once for the Master Token / Seal SK in the foreground, verifies it immediately, spawns a detached background server via `--token-stdin`, waits for the listener to bind, and exits cleanly—eliminating complex shell `read`/`setsid` one-liners while keeping **zero secrets on disk**.
+- **CLI Help & Docs (`src/main.rs`, `README.md`, `docs/DEPLOYMENT.md`):** Updated `ailanm serve --help` with `--daemon` examples and explicit disk/env trade-off notes on `--token-file`/`--token-env`, and made `--daemon` the primary Zero-Disk-Secret deployment method in `docs/DEPLOYMENT.md`.
+
 ## [v0.1.5] — 2026-12-17
 
 ### Security

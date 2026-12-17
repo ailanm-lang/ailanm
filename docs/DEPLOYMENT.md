@@ -16,22 +16,20 @@ ailanm seal-keypair
 
 `ailanm serve` enables **`SO_REUSEPORT`** and **PID handover (`<input>.pid`)** by default on Unix.
 
-### Interactive / Non-Persistent Secret Boot (Recommended for Maximum Zero-Trust)
+### Zero-Disk-Secret Background Daemon (`--daemon`, Recommended)
 ```bash
-read -rsp "Seal SK (ailanm_ssk_...): " TOK && echo && \
-  { printf '%s\n' "$TOK" | setsid /usr/local/bin/ailanm serve /opt/ailanm-site/app.aiw \
-    --addr 127.0.0.1:8093 \
-    --db /opt/ailanm-site/data.db \
-    --assets /opt/ailanm-site/assets \
-    --uploads /opt/ailanm-site/uploads \
-    --pid-file /opt/ailanm-site/ailanm.pid \
-    --token-stdin >/opt/ailanm-site/server.log 2>&1 & } && \
-  unset TOK
+ailanm serve /opt/ailanm-site/app.aiw \
+  --addr 127.0.0.1:8093 \
+  --db /opt/ailanm-site/data.db \
+  --assets /opt/ailanm-site/assets \
+  --uploads /opt/ailanm-site/uploads \
+  --daemon
 ```
-- The secret is **never written to disk or bash history** and is zeroized (`0x00`) in RAM before the socket binds.
-- Running the exact same command again after replacing `app.aiw` (or upgrading `/usr/local/bin/ailanm`) binds the new listener first, updates `ailanm.pid`, and gracefully `SIGTERM`s the old PID with **zero downtime and zero user logouts**.
+- Prompts once interactively for your `ailanm_ssk_...` (or Master Token), unseals into RAM, **zeroizes (`0x00`) the key**, detaches cleanly into the background (writing logs to `<input>.log` or `--log-file`), and performs a **zero-downtime `SO_REUSEPORT` handover** if an older instance is running.
+- **Zero secrets ever touch the disk.** After a server reboot, simply run the same command once over SSH.
 
-### Systemd Service with `LoadCredential` (`--token-file`)
+### Optional: Systemd Service with `LoadCredential` (Auto-Reboot at Your Own Risk)
+> **Security Trade-Off:** Automatic reboot recovery without human input requires storing the unseal key on disk (e.g. `/etc/ailanm/seal.sk`). By default AILanm **never** writes keys to disk. Only use `systemd` + `--token-file` if you accept the risk of on-disk key storage (protect `chmod 400`, exclude from backups/snapshots, or use TPM2 `systemd-creds encrypt`).
 ```ini
 [Unit]
 Description=AILanm Zero-Trust Web Runtime

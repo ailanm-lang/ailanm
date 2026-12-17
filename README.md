@@ -130,6 +130,8 @@ ailanm seal -i app.ir1 --seal-pk ailanm_spk_... -o app.aiw
 
 # 5. Boot the production server (prompts once for ailanm_ssk_..., unseals in RAM, then zeroizes)
 ailanm serve app.aiw --addr 127.0.0.1:8080 --db data.db
+# Or add --daemon (-d) to run in the background with zero shell scripts and zero disk secrets:
+# ailanm serve app.aiw --addr 127.0.0.1:8080 --db data.db --daemon
 ```
 
 Open `http://127.0.0.1:8080` — your encrypted app is live with CSP nonces, HSTS, CSRF protection, and Dark/Light UI out of the box.
