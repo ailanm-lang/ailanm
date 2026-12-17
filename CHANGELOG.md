@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to **AILanm** are documented in this file.
+
+## [v0.1.2] — 2026-12-17
+
+### Security & Cryptography Hardening (Breaking Wire/Schema Update)
+- **KDF Public-Key Binding & AEAD AAD (`src/crypto.rs`):**
+  - `◈AIW2` and `◈VAULT1` now bind `shared || eph_pk || owner_pk` into the `BLAKE3` KDF and pass `magic || eph_pk` as `XChaCha20-Poly1305` AAD.
+  - `◈AIW1` now binds `◈AIW1` as AEAD AAD.
+- **Constant-Time Comparisons (`src/auth.rs`):** Replaced hand-rolled byte comparison with `subtle::ConstantTimeEq`.
+- **Keyed BLAKE3 OTP Hashing (`src/auth.rs`, `src/db.rs`, `src/runtime.rs`):** 6-digit OTPs (`⌘47` / `⌘48`) now store server-keyed `blake3::keyed_hash` MACs instead of plain hashes, preventing offline brute-force against DB/WAL snapshots.
+- **Session-Bound CSRF (`src/auth.rs`, `src/runtime.rs`):** Signed CSRF tokens are now scoped to the authenticated session identity (`sub`), with a separate `anon` scope for unauthenticated forms.
+- **Proxy IP Hardening (`src/runtime.rs`):** `client_ip()` now takes the rightmost non-empty `X-Forwarded-For` entry when trusting proxies to prevent client-header rate-limit spoofing, and `ws_hubs` mutex access recovers cleanly if poisoned.
+
+### Performance & Database
+- **PostgreSQL `JSONB` + GIN Index (`src/db.rs`):** Migrated `_ailanm_records.data` from `TEXT` to `JSONB` with `idx_ailanm_data_gin` and SQL query pushdown (`@>`).
+- **SQLite & Postgres Query Pushdown (`src/db.rs`):** `select`, `update`, and `delete` now push `id`, `created_at`, and string field filters down to SQL inside explicit transactions (`BEGIN IMMEDIATE` / `FOR UPDATE`).
+
+### Documentation & Tooling
+- Synced `Cargo.toml` / CLI version (`0.1.2`) and `docs/ARCHITECTURE.md`.
+- Redesigned `README.md` with a visual `◈IR1` -> `◈AIW2` flow, 60-second tryout, and reverse-proxy compatibility notes.
+
+> **Upgrade Note:** Due to the `◈AIW1`/`◈AIW2`/`◈VAULT1` AAD/KDF upgrade and Postgres `JSONB` schema change, re-seal `.aiw` artifacts with `v0.1.2` and initialize/migrate any pre-`v0.1.2` PostgreSQL `_ailanm_records` tables.
+
+---
+
+## [v0.1.1] — 2026-12-16
+
+- Dual-licensed under **MIT OR Apache-2.0**.
+- Added static `linux-musl` (`x86_64`, `aarch64`) release binaries and automated `SHA256SUMS.txt` verification in `install.sh` / `install.ps1`.
+- Cross-platform CI (`ubuntu-latest`, `macos-15-intel`, `windows-latest`).
+
+---
+
+## [v0.1.0] — 2026-12-15
+
+- Initial public release of the **AILanm** symbolic web language (`◈IR1`), Braille cryptographic sealer (`◈AIW1` / `◈AIW2`), offline-only database vault (`◈VAULT1`), and zero-downtime `SO_REUSEPORT` Rust runtime.
