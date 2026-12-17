@@ -204,9 +204,20 @@ impl AuthEngine {
             .is_ok()
     }
 
+    #[allow(dead_code)]
     pub fn issue_session(&self, user_id: &str, role: &str, ttl_secs: i64) -> String {
+        self.issue_session_with_jti(user_id, role, ttl_secs).0
+    }
+
+    pub fn issue_session_with_jti(
+        &self,
+        user_id: &str,
+        role: &str,
+        ttl_secs: i64,
+    ) -> (String, String) {
         let mut jti_raw = [0u8; 16];
         OsRng.fill_bytes(&mut jti_raw);
+        let jti = hex::encode(jti_raw);
         let now = now_secs();
         let now_ms = now_millis();
         let claims = SessionClaims {
@@ -214,12 +225,12 @@ impl AuthEngine {
             role: role.to_string(),
             exp: now.saturating_add(ttl_secs.max(0)),
             iat: now_ms,
-            jti: hex::encode(jti_raw),
+            jti: jti.clone(),
         };
         let payload = serde_json::to_vec(&claims).unwrap_or_default();
         let payload_hex = hex::encode(&payload);
         let mac = blake3::keyed_hash(&self.session_key, payload_hex.as_bytes());
-        format!("{}.{}", payload_hex, mac.to_hex())
+        (format!("{}.{}", payload_hex, mac.to_hex()), jti)
     }
 
     pub fn verify_session(&self, token: &str) -> Option<SessionClaims> {

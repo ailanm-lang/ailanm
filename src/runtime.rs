@@ -1540,6 +1540,10 @@ impl<'a> ExecCtx<'a> {
                 }
                 if sub.set_cookie.is_some() {
                     self.set_cookie = sub.set_cookie;
+                    self.session_user = sub.session_user;
+                    self.session_role = sub.session_role;
+                    self.session_jti = sub.session_jti;
+                    self.session_token = sub.session_token;
                 }
                 if sub.clear_site_data {
                     self.clear_site_data = true;
@@ -1559,7 +1563,7 @@ impl<'a> ExecCtx<'a> {
                     None => "user".to_string(),
                 };
                 let ttl = self.state.config.session_ttl_secs.max(60);
-                let sid = self.state.auth.issue_session(&uid, &role, ttl);
+                let (sid, jti) = self.state.auth.issue_session_with_jti(&uid, &role, ttl);
                 let cookie = if self.is_https {
                     format!(
                         "__Host-ailanm_sid={}; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age={}",
@@ -1571,6 +1575,10 @@ impl<'a> ExecCtx<'a> {
                         sid, ttl
                     )
                 };
+                self.session_user = uid;
+                self.session_role = role;
+                self.session_jti = jti;
+                self.session_token = Some(sid);
                 self.set_cookie = Some(cookie);
             }
             Stmt::ClearSession => {
@@ -1582,6 +1590,10 @@ impl<'a> ExecCtx<'a> {
                 } else {
                     "ailanm_sid=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
                 };
+                self.session_user.clear();
+                self.session_role.clear();
+                self.session_jti.clear();
+                self.session_token = None;
                 self.set_cookie = Some(cookie.to_string());
                 self.clear_site_data = true;
             }
