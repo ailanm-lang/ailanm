@@ -3,7 +3,13 @@ set -eu
 
 REPO="ailanm-lang/ailanm"
 BIN_NAME="ailanm"
-INSTALL_DIR="${AILANM_INSTALL_DIR:-$HOME/.local/bin}"
+if [ -n "${AILANM_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR="$AILANM_INSTALL_DIR"
+elif [ "$(id -u)" -eq 0 ]; then
+    INSTALL_DIR="/usr/local/bin"
+else
+    INSTALL_DIR="$HOME/.local/bin"
+fi
 VERSION="${AILANM_VERSION:-latest}"
 
 need_cmd() {
