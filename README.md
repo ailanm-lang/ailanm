@@ -3,13 +3,14 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ailanm-lockup-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/ailanm-lockup-light.svg">
-  <img alt="AILanm" src="assets/ailanm-lockup-dark.svg" width="300">
+  <img alt="AILanm" src="assets/ailanm-lockup-dark.svg" width="320">
 </picture>
 
 <h3>The AI-Native Encrypted Web Language &amp; Zero-Trust Rust Runtime</h3>
 
 <p>
-  <strong>Write in symbolic opcodes. Blind-seal without secrets. Unseal in RAM. Zeroize before serving.</strong>
+  <strong>What if your AI agent could build and package your entire production backend without ever seeing a secret —<br>
+  and even a compromised server couldn't read your source code or database?</strong>
 </p>
 
 <p>
@@ -19,107 +20,152 @@
   <a href="https://ailanm.181883.xyz"><img src="https://img.shields.io/badge/Live%20Demo-ailanm.181883.xyz-10B981?style=flat-square" alt="Live Demo"></a>
 </p>
 
+<p>
+  <a href="#try-it-in-60-seconds"><strong>60-Second Quick Start</strong></a> ·
+  <a href="#see-it-in-action">See It in Action</a> ·
+  <a href="#why-ailanm-is-different">Why AILanm</a> ·
+  <a href="#core-capabilities">Capabilities</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+<sub>Zero <code>unsafe</code> Rust · Single static binary · Memory zeroized (<code>0x00</code>) before <code>bind()</code> · Works standalone or behind Nginx, Caddy, Traefik &amp; Cloudflare Tunnel</sub>
+
 </div>
 
 ---
 
-## The Problem AILanm Solves
+## Why AILanm Exists
 
-Traditional web frameworks were designed for humans writing verbose boilerplate — and they force you to share `.env` secrets, plaintext source code, and database keys across CI runners, servers, and AI coding agents.
+Every modern web stack forces an uncomfortable trade-off:
+- Handing `.env` files, API keys, and plaintext source code to **AI coding agents, CI runners, and cloud servers**.
+- Knowing that if a server or database backup is ever breached, **your source code and user PII are sitting there in plaintext**.
 
-**AILanm** flips the model:
-1. **Built for AI Velocity (`◈IR1`):** Compact numeric/symbolic opcodes (`⌘01`–`⌘94`) with `hex:`/`b64:`/`bin:` literals — zero English keywords, zero syntax ambiguity, single-command `check` and dry-run `test`.
-2. **Zero-Trust Compilation (`◈AIW2`):** Your AI agent or CI pipeline seals production builds using **only your public key (`ailanm_spk_...`)**. It can build and package apps endlessly without ever seeing your `ailanm_ssk_...` secret key.
-3. **Zero-Leak Runtime:** `ailanm serve` unseals the Braille artifact into RAM, **immediately zeroizes (`0x00`) the secret key**, encrypts sensitive DB columns offline-only (`◈VAULT1`), and handles rolling updates with **`SO_REUSEPORT` zero-downtime handover**.
+**AILanm flips the entire security model upside down:**
+
+1. **AI Writes Compact Opcodes (`◈IR1`) — Zero Ambiguity:** Built specifically for AI agents (`⌘01`–`⌘94` + `hex:`/`b64:`/`bin:` literals). No verbose boilerplate, no syntax drift, and instant validation with `ailanm check` and `ailanm test`.
+2. **Blind-Seal Without Secrets (`◈AIW2`):** Give your AI agent or CI pipeline **only a public key (`ailanm_spk_...`)**. It can compile, shuffle opcodes, and seal production builds endlessly — without ever being able to unseal them.
+3. **Zero-Leak Runtime & Offline-Only PII (`◈VAULT1`):** `ailanm serve` unseals the Braille artifact into RAM, **immediately overwrites (`0x00`) the secret key before opening a socket**, stores sensitive DB fields encrypted offline-only (`◈VAULT1`), and rolls out updates with **zero `502`s and zero user logouts**.
+
+---
+
+## See It in Action
+
+Your AI agent writes compact, machine-exact `◈IR1` — and seals it into an **All-Or-Nothing (`BLAKE3` + `XChaCha20-Poly1305`) Unicode Braille artifact** using only your public key:
 
 ```text
-  ◈IR1 Source  ──▶  Fisher-Yates Shuffle (256-bit salt)  ──▶  AONT (BLAKE3) + XChaCha20-Poly1305
-                                                                           │
-  Offline ssk  ──▶  RAM-Only Unseal + 0x00 Zeroize  ◀──  app.aiw (◈AIW2 Braille)
-       │
-       └──▶  HTTP + WebSocket + SSE + SQLite WAL / Postgres (rustls PgPool) + ◈VAULT1
+  ◈IR1 Source (written by AI)
+  ◈IR1|⌘01:4869|⌘02[1,1,hex:]|⌘10[2F]{⌘20:01;⌘22(1,48656C6C6F)}
+        │
+        ▼  ailanm seal --seal-pk ailanm_spk_... -o app.aiw
+  ◈AIW2 Artifact (on disk / CI / server — 0 plaintext, 1-byte tamper = unrecoverable)
+  ◈AIW2
+  ⣟⡿⣷⣵⣰⣻⣽⢻⢯⢿⣷⣻⢿⣶⣵⣰⣻⣽⢻⢯⢿⣷⣻⢿...
+        │
+        ▼  ailanm serve app.aiw  (unseals in RAM -> 0x00 zeroize -> HTTP/WS/SSE)
+  Live Web App + SQLite WAL / Postgres JSONB + ◈VAULT1
 ```
 
 ---
 
-## Installation
+## Why AILanm Is Different
 
-Installers fetch the **latest stable release** by default and verify `SHA256SUMS.txt` automatically.
+| Capability | Traditional Web Stack | AILanm Enterprise |
+| :--- | :--- | :--- |
+| **Source on Server** | Plaintext JS/Py/Go/templates on disk | **Encrypted `◈AIW2` Braille** + per-build Fisher-Yates shuffled opcodes |
+| **Tamper Resistance** | Partial file reads still expose code | **AONT (`BLAKE3`) + `XChaCha20-Poly1305`** (with KDF public-key binding + AEAD AAD) |
+| **AI / CI Secret Exposure** | Needs `.env` / deploy secrets | **Blind-Seal (`ailanm_spk_...`)** — AI & CI never see secret keys |
+| **Runtime Key Hygiene** | Secrets stay in `process.env` | **RAM-only unseal + immediate `0x00` zeroize** before `bind()` |
+| **Database PII** | Readable if DB/backup is dumped | **`◈VAULT1`** (`X25519` offline-only decrypt) + `⌘4B` keyed blind index |
+| **Zero-Downtime Updates** | Needs PM2 / Docker / K8s gymnastics | **Built-in `SO_REUSEPORT` + PID handover** (zero `502`, zero logouts) |
+| **Security Defaults** | Opt-in middleware you have to wire | **ON by default:** CSP `nonce`, HSTS, session-bound CSRF, Same-Origin, Argon2id, SSRF pin |
+
+---
+
+## Install in Seconds
+
+Installers pull the **latest stable release** and verify `SHA256SUMS.txt` automatically.
 
 ### Linux & macOS
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ailanm-lang/ailanm/main/install.sh | sh
 ```
 
-### Windows (PowerShell)
+<details>
+<summary><strong>Windows (PowerShell) &amp; Cargo Source Install</strong></summary>
+
+**Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/ailanm-lang/ailanm/main/install.ps1 | iex
 ```
 
-### Cargo (From Source)
+**Cargo (From Source):**
 ```sh
 cargo install --git https://github.com/ailanm-lang/ailanm --locked
 ```
 
-> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.1.0` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
+> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.1.2` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
+
+</details>
 
 ---
 
-## Why AILanm Stands Apart
+## Try It in 60 Seconds
 
-| Capability | Traditional Web Stack | AILanm Enterprise |
-| :--- | :--- | :--- |
-| **Source & Bytecode** | Plaintext on disk | `◈IR1` + per-build Fisher-Yates shuffled opcodes |
-| **Artifact Protection** | None / `.env` secrets | **AONT (`BLAKE3`) + `XChaCha20-Poly1305`** (`◈AIW1` / `◈AIW2`) |
-| **AI / CI Secret Exposure** | Needs deploy secrets | **Blind-Seal (`ailanm_spk_...`)** — AI never sees secret keys |
-| **Runtime Key Hygiene** | Keys live in `process.env` | **RAM-only unseal + immediate `0x00` zeroize** before `bind()` |
-| **Database PII** | Readable if DB is dumped | **`◈VAULT1`** (`X25519` offline-only decrypt) + `⌘4B` blind index |
-| **Zero-Downtime Updates** | Requires PM2/Docker/Nginx tricks | **Built-in `SO_REUSEPORT` + PID handover** (zero `502`, zero logouts) |
-| **Security Defaults** | Opt-in middleware | **ON by default:** CSP `nonce`, HSTS, CSRF, Same-Origin, Argon2id, SSRF pin |
-
----
-
-## 60-Second Quick Start
+Test the entire zero-trust workflow right on your laptop:
 
 ```bash
-# 1. Generate offline 256-bit Master Token & X25519 Vault Keypair (shown once — store offline!)
+# 1. Generate your offline Master Token & X25519 Vault Keypair (shown once — save offline!)
 ailanm init
 
-# 2. Generate Asymmetric Seal Keypair (◈AIW2) — share ONLY ailanm_spk_... with AI / CI
+# 2. Generate an Asymmetric Seal Keypair (◈AIW2) — share ONLY ailanm_spk_... with AI / CI
 ailanm seal-keypair
 
-# 3. Hand the built-in opcode spec to any AI coding agent
-ailanm spec
+# 3. Create a minimal ◈IR1 app ("Hi" on "/")
+printf '◈IR1|⌘01:4869|⌘02[1,1,hex:]|⌘10[2F]{⌘20:01;⌘22(1,48656C6C6F)}\n' > app.ir1
 
-# 4. Validate, dry-run test all GET routes, and blind-seal ◈IR1 -> app.aiw
+# 4. Validate syntax, dry-run test all GET routes, and blind-seal with your public key
 ailanm check -i app.ir1
 ailanm test -i app.ir1
 ailanm seal -i app.ir1 --seal-pk ailanm_spk_... -o app.aiw
 
-# 5. Boot production server (prompts once for Seal SK / Master Token, then zeroizes)
-ailanm serve app.aiw --addr 127.0.0.1:8080 --db data.db --assets ./assets --uploads ./uploads
+# 5. Boot the production server (prompts once for ailanm_ssk_..., unseals in RAM, then zeroizes)
+ailanm serve app.aiw --addr 127.0.0.1:8080 --db data.db
 ```
 
-### Zero-Downtime Key Rotation & Offline Decryption
+Open `http://127.0.0.1:8080` — your encrypted app is live with CSP nonces, HSTS, CSRF protection, and Dark/Light UI out of the box.
+
+### Hand It to Your AI Coding Agent
+Give any AI agent (Claude, GPT, Gemini, Cursor, etc.) the built-in spec and let it build full-stack apps for you:
 ```bash
-# Decrypt ◈VAULT1 fields offline with your Vault Private Key
+ailanm spec
+```
+Pair it with [`AI_SKILL.md`](AI_SKILL.md) and [`docs/AI_REFERENCE.md`](docs/AI_REFERENCE.md), and your AI can write, `encode --batch`, `check`, `test`, and blind-seal production builds using only `ailanm_spk_...`.
+
+---
+
+## Zero-Downtime Operations & Key Rotation
+
+```bash
+# Decrypt ◈VAULT1 database fields strictly offline on your own machine
 ailanm vault-open --data "◈VAULT1:..."
 
-# Rotate Master Token / Seal Keypair seamlessly without logging out active users
+# Rotate Master Token or Seal Keypair with zero user logouts
 ailanm rekey -i app.aiw -o app_new.aiw --db data.db
 
-# Re-encrypt all live DB ◈VAULT1 fields from old Vault SK to a new Vault PK
+# Re-encrypt all live DB ◈VAULT1 fields from old Vault SK to a new Vault PK (zero downtime)
 ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 ```
+
+Works **standalone** or behind **Nginx, Caddy, Traefik, Cloudflare Tunnel, or AWS ALB** (loopback proxies are trusted automatically; pass `--trust-proxy` for remote/Docker/tunnel proxies).
 
 ---
 
 ## Core Capabilities
 
-- **Full-Stack Web & APIs:** `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, reusable functions (`⌘18`), `If/Else`, `ForEach`, `WhileLoop`, Int + Float math, JSON parsing/serialization, and SEO/GEO `<head>` injection (`⌘2M` + `⌘94`).
+- **Full-Stack Web & APIs:** `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, user-defined functions (`⌘18`), `If/Else`, `ForEach`, `WhileLoop`, Int + Float math, JSON parsing/serialization, and SEO/GEO `<head>` injection (`⌘2M` + `⌘94`).
 - **Realtime & Background Jobs:** Room-isolated WebSockets (`⌘15` with `64 KB` cap, `60 msgs / 10s` limit, `60s` idle ping), Server-Sent Events (`⌘91`), and periodic Cron jobs (`⌘19`).
-- **Storage & Media:** SQLite WAL (with `BEGIN IMMEDIATE` transactions) or PostgreSQL (`rustls` TLS + 16-conn `PgPool`), static `/assets/` & `/uploads/` with `ETag` (`304`) and `206 Range` streaming, and secure downloads (`⌘29`).
-- **Interop & Comms:** Outbound HTTPS (`⌘71` with IP/DNS SSRF pinning), native TLS SMTP (`⌘72`), 6-digit OTP (`⌘47`/`⌘48`), HMAC-SHA256 webhook verification (`⌘49`), and sandboxed Python/Node/Go bridges (`⌘70`).
+- **Storage & Media:** SQLite WAL (`BEGIN IMMEDIATE` transactions) or PostgreSQL (`JSONB` + GIN index, `rustls` TLS + 16-conn `PgPool`), static `/assets/` & `/uploads/` with `ETag` (`304`) and `206 Range` streaming, and secure downloads (`⌘29`).
+- **Auth, Comms & Bridges:** Argon2id passwords, `subtle` constant-time checks, session-bound CSRF, keyed BLAKE3 6-digit OTP (`⌘47`/`⌘48`), HMAC-SHA256 webhook verification (`⌘49`), outbound HTTPS (`⌘71` with DNS-pinned SSRF protection), native TLS SMTP (`⌘72`), and sandboxed Python/Node/Go bridges (`⌘70`).
 
 ---
 
@@ -130,7 +176,7 @@ ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 | **[AI & Developer Reference](docs/AI_REFERENCE.md)** | Complete `◈IR1` opcode dictionary, runtime flags, and security details |
 | **[AI Authoring Skill](AI_SKILL.md)** | Drop-in system instructions for AI coding agents |
 | **[Architecture & Cryptography](docs/ARCHITECTURE.md)** | Zero-trust pipeline, AONT, `◈AIW2`, `◈VAULT1`, and `SO_REUSEPORT` internals |
-| **[Production Deployment Guide](docs/DEPLOYMENT.md)** | Systemd `LoadCredential`, Nginx reverse proxy, Postgres TLS, and key rotation |
+| **[Production Deployment Guide](docs/DEPLOYMENT.md)** | Systemd `LoadCredential`, reverse proxies, Postgres TLS, and key rotation |
 | **[Security Policy](SECURITY.md)** | Vulnerability reporting and cryptographic guarantees |
 | **[Contributing](CONTRIBUTING.md)** | Local dev setup, clippy/test rules, and PR checklist |
 

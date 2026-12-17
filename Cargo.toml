@@ -1,6 +1,6 @@
 [package]
 name = "ailanm"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "AILanm — AI-Native Zero-Human-Readable Web Programming Language, Cryptographic Sealer & Runtime"
 license = "MIT OR Apache-2.0"
@@ -24,6 +24,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+subtle = "2.6"
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["ws"] }
 ureq = { version = "2.10", features = ["json"] }

@@ -24,7 +24,7 @@ flowchart LR
 Every `ailanm seal` invocation generates a fresh 256-bit `build_salt` and performs a **Fisher-Yates permutation** over opcodes `0..=255`. Two builds of the exact same `◈IR1` source produce completely different internal opcode tables and ciphertexts.
 
 ### B. All-Or-Nothing Transform (`BLAKE3` + `XChaCha20-Poly1305`)
-Before encryption, the compiled payload undergoes an **All-Or-Nothing Transform (AONT)** using `BLAKE3`. Partial slices (first, middle, or last bytes) cannot be decrypted independently; losing even 1 byte makes recovery cryptographically impossible. The output is then encrypted with `XChaCha20-Poly1305` (24-byte `OsRng` nonce) and rendered as Unicode Braille (`◈AIW1` or `◈AIW2`).
+Before encryption, the compiled payload undergoes an **All-Or-Nothing Transform (AONT)** using `BLAKE3`. Partial slices (first, middle, or last bytes) cannot be decrypted independently; losing even 1 byte makes recovery cryptographically impossible. The output is then encrypted with `XChaCha20-Poly1305` (24-byte `OsRng` nonce, with magic header / ephemeral public key bound as AEAD AAD) and rendered as Unicode Braille (`◈AIW1` or `◈AIW2`). For `◈AIW2` and `◈VAULT1`, the X25519 KDF binds `shared || eph_pk || owner_pk`.
 
 ### C. Asymmetric Blind-Sealing (`◈AIW2`: `ailanm_spk_` / `ailanm_ssk_`)
 - **Builder / AI Agent:** Holds only the X25519 **Seal Public Key** (`ailanm_spk_...`). Can compile and seal `app_next.aiw` blindly, but **cannot unseal** any `.aiw` file.
@@ -41,4 +41,4 @@ Before encryption, the compiled payload undergoes an **All-Or-Nothing Transform 
 
 - **Default-ON `SO_REUSEPORT` Handover:** On Unix, `ailanm serve` binds the listening socket with `SO_REUSEPORT`, atomically writes its PID to `<input>.pid` (or `--pid-file <PATH>`), verifies the previous PID belongs to `ailanm`, and sends `SIGTERM`. The old instance drains in-flight connections, closes WebSockets cleanly, checkpoints SQLite WAL, and exits with **zero `502` downtime**.
 - **Zero-Logout Restarts:** By default, a 256-bit `session_key_v1` is wrapped with a key derived from the Master Token / Seal SK and persisted in `_ailanm_kv`. Rolling restarts and `ailanm rekey` unwrap or re-wrap this key seamlessly without invalidating active user sessions.
-- **Database Backends:** Single-node **SQLite (WAL + `BEGIN IMMEDIATE` transactions)** or multi-node **PostgreSQL** with default `rustls` TLS (`webpki-roots`) and a bounded 16-connection `PgPool`.
+- **Database Backends:** Single-node **SQLite (WAL + `BEGIN IMMEDIATE` transactions)** or multi-node **PostgreSQL** (`JSONB` + GIN index, default `rustls` TLS via `webpki-roots`, and a bounded 16-connection `PgPool`).

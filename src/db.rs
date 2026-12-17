@@ -229,10 +229,11 @@ impl Database {
                 "CREATE TABLE IF NOT EXISTS _ailanm_records (
                      id BIGSERIAL PRIMARY KEY,
                      tbl TEXT NOT NULL,
-                     data TEXT NOT NULL,
+                     data JSONB NOT NULL,
                      created_at BIGINT NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS idx_ailanm_tbl ON _ailanm_records(tbl);
+                 CREATE INDEX IF NOT EXISTS idx_ailanm_data_gin ON _ailanm_records USING GIN (data);
                  CREATE TABLE IF NOT EXISTS _ailanm_resets (
                      token_hash TEXT PRIMARY KEY,
                      email TEXT NOT NULL,
@@ -273,12 +274,12 @@ impl Database {
         if !valid_ident(table) {
             return Err(format!("Invalid table identifier: {}", table));
         }
-        let json_str = serde_json::to_string(&Value::Object(fields))
-            .map_err(|e| format!("JSON serialize error: {}", e))?;
         let ts = now_secs();
 
         match &self.backend {
             DbBackend::Sqlite(c) => {
+                let json_str = serde_json::to_string(&Value::Object(fields))
+                    .map_err(|e| format!("JSON serialize error: {}", e))?;
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
                 conn.execute(
                     "INSERT INTO _ailanm_records (tbl, data, created_at) VALUES (?1, ?2, ?3)",
@@ -288,10 +289,11 @@ impl Database {
                 Ok(conn.last_insert_rowid())
             }
             DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+                let json_val = Value::Object(fields);
                 let row = pg
                     .query_one(
                         "INSERT INTO _ailanm_records (tbl, data, created_at) VALUES ($1, $2, $3) RETURNING id",
-                        &[&table, &json_str, &ts],
+                        &[&table, &json_val, &ts],
                     )
                     .map_err(|e| format!("Postgres insert error: {}", e))?;
                 Ok(row.get(0))
@@ -433,29 +435,96 @@ impl Database {
             DbBackend::Postgres(pool) => {
                 let sql_lim: Option<i64> = limit.map(|l| l as i64);
                 let sql_off: i64 = offset as i64;
-                let raw_rows: Vec<(i64, String, i64)> = pool.with_pg(|pg| {
-                    let rows = if sql_pagination {
-                        let q = format!(
-                            "SELECT id, data, created_at FROM _ailanm_records WHERE tbl = $1 ORDER BY id {} LIMIT $2 OFFSET $3",
-                            order_dir
-                        );
-                        pg.query(&q, &[&table, &sql_lim, &sql_off])
-                    } else {
-                        let q = format!(
-                            "SELECT id, data, created_at FROM _ailanm_records WHERE tbl = $1 ORDER BY id {}",
-                            order_dir
-                        );
-                        pg.query(&q, &[&table])
+                let mut pg_filter = Map::new();
+                let mut id_filter: Option<i64> = None;
+                let mut created_filter: Option<i64> = None;
+                let mut can_push_all = search_q.is_none();
+
+                for (k, fv) in filter {
+                    if matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc") {
+                        continue;
                     }
-                    .map_err(|e| format!("Postgres query error: {}", e))?;
+                    if k == "id" {
+                        if let Some(id_num) = fv.as_i64().or_else(|| {
+                            fv.as_str().and_then(|s| {
+                                let p = s.parse::<i64>().ok()?;
+                                if p.to_string() == s { Some(p) } else { None }
+                            })
+                        }) {
+                            id_filter = Some(id_num);
+                        } else {
+                            can_push_all = false;
+                        }
+                    } else if k == "created_at" {
+                        if let Some(ts_num) = fv.as_i64().or_else(|| {
+                            fv.as_str().and_then(|s| {
+                                let p = s.parse::<i64>().ok()?;
+                                if p.to_string() == s { Some(p) } else { None }
+                            })
+                        }) {
+                            created_filter = Some(ts_num);
+                        } else {
+                            can_push_all = false;
+                        }
+                    } else if valid_ident(k) {
+                        match fv {
+                            Value::String(s)
+                                if !matches!(s.as_str(), "true" | "false" | "null")
+                                    && s.parse::<f64>().is_err() =>
+                            {
+                                pg_filter.insert(k.clone(), Value::String(s.clone()));
+                            }
+                            _ => {
+                                can_push_all = false;
+                            }
+                        }
+                    } else {
+                        can_push_all = false;
+                    }
+                }
+
+                let push_pg_pag = can_push_all && (limit.is_some() || offset > 0);
+                let pg_filter_val = Value::Object(pg_filter);
+                let has_json_filter = !pg_filter_val.as_object().map(|m| m.is_empty()).unwrap_or(true);
+
+                let raw_rows: Vec<(i64, Value, i64)> = pool.with_pg(|pg| {
+                    let mut conds = vec!["tbl = $1".to_string()];
+                    let mut params_dyn: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&table];
+                    if let Some(ref id_n) = id_filter {
+                        params_dyn.push(id_n);
+                        conds.push(format!("id = ${}", params_dyn.len()));
+                    }
+                    if let Some(ref cr_n) = created_filter {
+                        params_dyn.push(cr_n);
+                        conds.push(format!("created_at = ${}", params_dyn.len()));
+                    }
+                    if has_json_filter {
+                        params_dyn.push(&pg_filter_val);
+                        conds.push(format!("data @> ${}", params_dyn.len()));
+                    }
+                    let mut q = format!(
+                        "SELECT id, data, created_at FROM _ailanm_records WHERE {} ORDER BY id {}",
+                        conds.join(" AND "),
+                        order_dir
+                    );
+                    if push_pg_pag {
+                        params_dyn.push(&sql_lim);
+                        let lim_idx = params_dyn.len();
+                        params_dyn.push(&sql_off);
+                        let off_idx = params_dyn.len();
+                        q.push_str(&format!(" LIMIT ${} OFFSET ${}", lim_idx, off_idx));
+                    }
+                    let rows = pg
+                        .query(&q, &params_dyn)
+                        .map_err(|e| format!("Postgres query error: {}", e))?;
                     Ok(rows
                         .into_iter()
                         .map(|r| (r.get(0), r.get(1), r.get(2)))
                         .collect())
                 })?;
 
-                for (id, data_str, created_at) in raw_rows {
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                for (id, data_val, created_at) in raw_rows {
+                    if let Value::Object(mut obj) = data_val {
                         obj.insert("id".to_string(), Value::from(id));
                         obj.entry("created_at".to_string())
                             .or_insert_with(|| Value::from(created_at));
@@ -466,13 +535,18 @@ impl Database {
                                 }
                             }
                             results.push(Value::Object(obj));
-                            if let Some(cap) = max_needed {
-                                if results.len() >= cap {
-                                    break;
+                            if !push_pg_pag {
+                                if let Some(cap) = max_needed {
+                                    if results.len() >= cap {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                if push_pg_pag {
+                    return Ok(results);
                 }
             }
         }
@@ -543,51 +617,174 @@ impl Database {
         match &self.backend {
             DbBackend::Sqlite(c) => {
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
-                let mut stmt = conn
-                    .prepare("SELECT id, data, created_at FROM _ailanm_records WHERE tbl = ?1")
-                    .map_err(|e| format!("DB prepare error: {}", e))?;
-                let rows: Vec<(i64, String, i64)> = stmt
-                    .query_map(params![table], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                    .map_err(|e| format!("DB query error: {}", e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| format!("DB row error: {}", e))?;
-
-                let mut count = 0usize;
-                for (id, data_str, created_at) in rows {
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
-                        let mut with_id = obj.clone();
-                        with_id.insert("id".to_string(), Value::from(id));
-                        with_id.insert("created_at".to_string(), Value::from(created_at));
-                        if matches_filter(&with_id, filter) {
-                            for (k, v) in updates {
-                                obj.insert(k.clone(), v.clone());
+                conn.execute("BEGIN IMMEDIATE", [])
+                    .map_err(|e| format!("DB begin transaction error: {}", e))?;
+                let res: Result<usize, String> = (|| {
+                    let mut where_clauses = vec!["tbl = ?1".to_string()];
+                    let mut bind_vals: Vec<rusqlite::types::Value> =
+                        vec![rusqlite::types::Value::Text(table.to_string())];
+                    for (k, fv) in filter {
+                        if matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc") {
+                            continue;
+                        }
+                        if k == "id" {
+                            if let Some(id_num) = fv.as_i64().or_else(|| {
+                                fv.as_str().and_then(|s| {
+                                    let p = s.parse::<i64>().ok()?;
+                                    if p.to_string() == s { Some(p) } else { None }
+                                })
+                            }) {
+                                let idx = bind_vals.len() + 1;
+                                where_clauses.push(format!("id = ?{}", idx));
+                                bind_vals.push(rusqlite::types::Value::Integer(id_num));
                             }
-                            let new_str = serde_json::to_string(&Value::Object(obj))
-                                .map_err(|e| format!("JSON serialize error: {}", e))?;
-                            conn.execute(
-                                "UPDATE _ailanm_records SET data = ?1 WHERE id = ?2",
-                                params![new_str, id],
-                            )
-                            .map_err(|e| format!("DB update error: {}", e))?;
-                            count += 1;
+                        } else if k == "created_at" {
+                            if let Some(ts_num) = fv.as_i64().or_else(|| {
+                                fv.as_str().and_then(|s| {
+                                    let p = s.parse::<i64>().ok()?;
+                                    if p.to_string() == s { Some(p) } else { None }
+                                })
+                            }) {
+                                let idx = bind_vals.len() + 1;
+                                where_clauses.push(format!("created_at = ?{}", idx));
+                                bind_vals.push(rusqlite::types::Value::Integer(ts_num));
+                            }
+                        } else if valid_ident(k) {
+                            if let Value::String(s) = fv {
+                                if !matches!(s.as_str(), "true" | "false" | "null")
+                                    && s.parse::<f64>().is_err()
+                                {
+                                    let idx = bind_vals.len() + 1;
+                                    where_clauses.push(format!(
+                                        "CAST(json_extract(data, '$.{}') AS TEXT) = ?{}",
+                                        k, idx
+                                    ));
+                                    bind_vals.push(rusqlite::types::Value::Text(s.clone()));
+                                }
+                            }
+                        }
+                    }
+                    let sql = format!(
+                        "SELECT id, data, created_at FROM _ailanm_records WHERE {}",
+                        where_clauses.join(" AND ")
+                    );
+                    let rows: Vec<(i64, String, i64)> = {
+                        let mut stmt = conn
+                            .prepare(&sql)
+                            .map_err(|e| format!("DB prepare error: {}", e))?;
+                        let collected = stmt
+                            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                            })
+                            .map_err(|e| format!("DB query error: {}", e))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("DB row error: {}", e))?;
+                        collected
+                    };
+
+                    let mut count = 0usize;
+                    for (id, data_str, created_at) in rows {
+                        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                            let mut with_id = obj.clone();
+                            with_id.insert("id".to_string(), Value::from(id));
+                            with_id.insert("created_at".to_string(), Value::from(created_at));
+                            if matches_filter(&with_id, filter) {
+                                for (k, v) in updates {
+                                    obj.insert(k.clone(), v.clone());
+                                }
+                                let new_str = serde_json::to_string(&Value::Object(obj))
+                                    .map_err(|e| format!("JSON serialize error: {}", e))?;
+                                conn.execute(
+                                    "UPDATE _ailanm_records SET data = ?1 WHERE id = ?2",
+                                    params![new_str, id],
+                                )
+                                .map_err(|e| format!("DB update error: {}", e))?;
+                                count += 1;
+                            }
+                        }
+                    }
+                    Ok(count)
+                })();
+                match res {
+                    Ok(cnt) => {
+                        conn.execute("COMMIT", [])
+                            .map_err(|e| format!("DB commit error: {}", e))?;
+                        Ok(cnt)
+                    }
+                    Err(e) => {
+                        let _ = conn.execute("ROLLBACK", []);
+                        Err(e)
+                    }
+                }
+            }
+            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+                let mut tx = pg
+                    .transaction()
+                    .map_err(|e| format!("Postgres transaction error: {}", e))?;
+                let mut pg_filter = Map::new();
+                let mut id_filter: Option<i64> = None;
+                let mut created_filter: Option<i64> = None;
+                for (k, fv) in filter {
+                    if matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc") {
+                        continue;
+                    }
+                    if k == "id" {
+                        if let Some(id_num) = fv.as_i64().or_else(|| {
+                            fv.as_str().and_then(|s| {
+                                let p = s.parse::<i64>().ok()?;
+                                if p.to_string() == s { Some(p) } else { None }
+                            })
+                        }) {
+                            id_filter = Some(id_num);
+                        }
+                    } else if k == "created_at" {
+                        if let Some(ts_num) = fv.as_i64().or_else(|| {
+                            fv.as_str().and_then(|s| {
+                                let p = s.parse::<i64>().ok()?;
+                                if p.to_string() == s { Some(p) } else { None }
+                            })
+                        }) {
+                            created_filter = Some(ts_num);
+                        }
+                    } else if valid_ident(k) {
+                        if let Value::String(s) = fv {
+                            if !matches!(s.as_str(), "true" | "false" | "null")
+                                && s.parse::<f64>().is_err()
+                            {
+                                pg_filter.insert(k.clone(), Value::String(s.clone()));
+                            }
                         }
                     }
                 }
-                Ok(count)
-            }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
-                let rows = pg
-                    .query(
-                        "SELECT id, data, created_at FROM _ailanm_records WHERE tbl = $1",
-                        &[&table],
-                    )
+                let pg_filter_val = Value::Object(pg_filter);
+                let has_json_filter = !pg_filter_val.as_object().map(|m| m.is_empty()).unwrap_or(true);
+                let mut conds = vec!["tbl = $1".to_string()];
+                let mut params_dyn: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&table];
+                if let Some(ref id_n) = id_filter {
+                    params_dyn.push(id_n);
+                    conds.push(format!("id = ${}", params_dyn.len()));
+                }
+                if let Some(ref cr_n) = created_filter {
+                    params_dyn.push(cr_n);
+                    conds.push(format!("created_at = ${}", params_dyn.len()));
+                }
+                if has_json_filter {
+                    params_dyn.push(&pg_filter_val);
+                    conds.push(format!("data @> ${}", params_dyn.len()));
+                }
+                let q = format!(
+                    "SELECT id, data, created_at FROM _ailanm_records WHERE {} FOR UPDATE",
+                    conds.join(" AND ")
+                );
+                let rows = tx
+                    .query(&q, &params_dyn)
                     .map_err(|e| format!("Postgres query error: {}", e))?;
                 let mut count = 0usize;
                 for row in rows {
                     let id: i64 = row.get(0);
-                    let data_str: String = row.get(1);
+                    let data_val: Value = row.get(1);
                     let created_at: i64 = row.get(2);
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                    if let Value::Object(mut obj) = data_val {
                         let mut with_id = obj.clone();
                         with_id.insert("id".to_string(), Value::from(id));
                         with_id.insert("created_at".to_string(), Value::from(created_at));
@@ -595,17 +792,18 @@ impl Database {
                             for (k, v) in updates {
                                 obj.insert(k.clone(), v.clone());
                             }
-                            let new_str = serde_json::to_string(&Value::Object(obj))
-                                .map_err(|e| format!("JSON serialize error: {}", e))?;
-                            pg.execute(
+                            let new_val = Value::Object(obj);
+                            tx.execute(
                                 "UPDATE _ailanm_records SET data = $1 WHERE id = $2",
-                                &[&new_str, &id],
+                                &[&new_val, &id],
                             )
                             .map_err(|e| format!("Postgres update error: {}", e))?;
                             count += 1;
                         }
                     }
                 }
+                tx.commit()
+                    .map_err(|e| format!("Postgres commit error: {}", e))?;
                 Ok(count)
             }),
         }
@@ -619,51 +817,176 @@ impl Database {
         match &self.backend {
             DbBackend::Sqlite(c) => {
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
-                let mut stmt = conn
-                    .prepare("SELECT id, data, created_at FROM _ailanm_records WHERE tbl = ?1")
-                    .map_err(|e| format!("DB prepare error: {}", e))?;
-                let rows: Vec<(i64, String, i64)> = stmt
-                    .query_map(params![table], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                    .map_err(|e| format!("DB query error: {}", e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| format!("DB row error: {}", e))?;
+                conn.execute("BEGIN IMMEDIATE", [])
+                    .map_err(|e| format!("DB begin transaction error: {}", e))?;
+                let res: Result<usize, String> = (|| {
+                    let mut where_clauses = vec!["tbl = ?1".to_string()];
+                    let mut bind_vals: Vec<rusqlite::types::Value> =
+                        vec![rusqlite::types::Value::Text(table.to_string())];
+                    for (k, fv) in filter {
+                        if matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc") {
+                            continue;
+                        }
+                        if k == "id" {
+                            if let Some(id_num) = fv.as_i64().or_else(|| {
+                                fv.as_str().and_then(|s| {
+                                    let p = s.parse::<i64>().ok()?;
+                                    if p.to_string() == s { Some(p) } else { None }
+                                })
+                            }) {
+                                let idx = bind_vals.len() + 1;
+                                where_clauses.push(format!("id = ?{}", idx));
+                                bind_vals.push(rusqlite::types::Value::Integer(id_num));
+                            }
+                        } else if k == "created_at" {
+                            if let Some(ts_num) = fv.as_i64().or_else(|| {
+                                fv.as_str().and_then(|s| {
+                                    let p = s.parse::<i64>().ok()?;
+                                    if p.to_string() == s { Some(p) } else { None }
+                                })
+                            }) {
+                                let idx = bind_vals.len() + 1;
+                                where_clauses.push(format!("created_at = ?{}", idx));
+                                bind_vals.push(rusqlite::types::Value::Integer(ts_num));
+                            }
+                        } else if valid_ident(k) {
+                            if let Value::String(s) = fv {
+                                if !matches!(s.as_str(), "true" | "false" | "null")
+                                    && s.parse::<f64>().is_err()
+                                {
+                                    let idx = bind_vals.len() + 1;
+                                    where_clauses.push(format!(
+                                        "CAST(json_extract(data, '$.{}') AS TEXT) = ?{}",
+                                        k, idx
+                                    ));
+                                    bind_vals.push(rusqlite::types::Value::Text(s.clone()));
+                                }
+                            }
+                        }
+                    }
+                    let sql = format!(
+                        "SELECT id, data, created_at FROM _ailanm_records WHERE {}",
+                        where_clauses.join(" AND ")
+                    );
+                    let rows: Vec<(i64, String, i64)> = {
+                        let mut stmt = conn
+                            .prepare(&sql)
+                            .map_err(|e| format!("DB prepare error: {}", e))?;
+                        let collected = stmt
+                            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                            })
+                            .map_err(|e| format!("DB query error: {}", e))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("DB row error: {}", e))?;
+                        collected
+                    };
 
-                let mut count = 0usize;
-                for (id, data_str, created_at) in rows {
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
-                        obj.insert("id".to_string(), Value::from(id));
-                        obj.insert("created_at".to_string(), Value::from(created_at));
-                        if matches_filter(&obj, filter) {
-                            conn.execute("DELETE FROM _ailanm_records WHERE id = ?1", params![id])
-                                .map_err(|e| format!("DB delete error: {}", e))?;
-                            count += 1;
+                    let mut count = 0usize;
+                    for (id, data_str, created_at) in rows {
+                        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                            obj.insert("id".to_string(), Value::from(id));
+                            obj.insert("created_at".to_string(), Value::from(created_at));
+                            if matches_filter(&obj, filter) {
+                                conn.execute("DELETE FROM _ailanm_records WHERE id = ?1", params![id])
+                                    .map_err(|e| format!("DB delete error: {}", e))?;
+                                count += 1;
+                            }
+                        }
+                    }
+                    Ok(count)
+                })();
+                match res {
+                    Ok(cnt) => {
+                        conn.execute("COMMIT", [])
+                            .map_err(|e| format!("DB commit error: {}", e))?;
+                        Ok(cnt)
+                    }
+                    Err(e) => {
+                        let _ = conn.execute("ROLLBACK", []);
+                        Err(e)
+                    }
+                }
+            }
+            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+                let mut tx = pg
+                    .transaction()
+                    .map_err(|e| format!("Postgres transaction error: {}", e))?;
+                let mut pg_filter = Map::new();
+                let mut id_filter: Option<i64> = None;
+                let mut created_filter: Option<i64> = None;
+                for (k, fv) in filter {
+                    if matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc") {
+                        continue;
+                    }
+                    if k == "id" {
+                        if let Some(id_num) = fv.as_i64().or_else(|| {
+                            fv.as_str().and_then(|s| {
+                                let p = s.parse::<i64>().ok()?;
+                                if p.to_string() == s { Some(p) } else { None }
+                            })
+                        }) {
+                            id_filter = Some(id_num);
+                        }
+                    } else if k == "created_at" {
+                        if let Some(ts_num) = fv.as_i64().or_else(|| {
+                            fv.as_str().and_then(|s| {
+                                let p = s.parse::<i64>().ok()?;
+                                if p.to_string() == s { Some(p) } else { None }
+                            })
+                        }) {
+                            created_filter = Some(ts_num);
+                        }
+                    } else if valid_ident(k) {
+                        if let Value::String(s) = fv {
+                            if !matches!(s.as_str(), "true" | "false" | "null")
+                                && s.parse::<f64>().is_err()
+                            {
+                                pg_filter.insert(k.clone(), Value::String(s.clone()));
+                            }
                         }
                     }
                 }
-                Ok(count)
-            }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
-                let rows = pg
-                    .query(
-                        "SELECT id, data, created_at FROM _ailanm_records WHERE tbl = $1",
-                        &[&table],
-                    )
+                let pg_filter_val = Value::Object(pg_filter);
+                let has_json_filter = !pg_filter_val.as_object().map(|m| m.is_empty()).unwrap_or(true);
+                let mut conds = vec!["tbl = $1".to_string()];
+                let mut params_dyn: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&table];
+                if let Some(ref id_n) = id_filter {
+                    params_dyn.push(id_n);
+                    conds.push(format!("id = ${}", params_dyn.len()));
+                }
+                if let Some(ref cr_n) = created_filter {
+                    params_dyn.push(cr_n);
+                    conds.push(format!("created_at = ${}", params_dyn.len()));
+                }
+                if has_json_filter {
+                    params_dyn.push(&pg_filter_val);
+                    conds.push(format!("data @> ${}", params_dyn.len()));
+                }
+                let q = format!(
+                    "SELECT id, data, created_at FROM _ailanm_records WHERE {} FOR UPDATE",
+                    conds.join(" AND ")
+                );
+                let rows = tx
+                    .query(&q, &params_dyn)
                     .map_err(|e| format!("Postgres query error: {}", e))?;
                 let mut count = 0usize;
                 for row in rows {
                     let id: i64 = row.get(0);
-                    let data_str: String = row.get(1);
+                    let data_val: Value = row.get(1);
                     let created_at: i64 = row.get(2);
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                    if let Value::Object(mut obj) = data_val {
                         obj.insert("id".to_string(), Value::from(id));
                         obj.insert("created_at".to_string(), Value::from(created_at));
                         if matches_filter(&obj, filter) {
-                            pg.execute("DELETE FROM _ailanm_records WHERE id = $1", &[&id])
+                            tx.execute("DELETE FROM _ailanm_records WHERE id = $1", &[&id])
                                 .map_err(|e| format!("Postgres delete error: {}", e))?;
                             count += 1;
                         }
                     }
                 }
+                tx.commit()
+                    .map_err(|e| format!("Postgres commit error: {}", e))?;
                 Ok(count)
             }),
         }
@@ -727,20 +1050,13 @@ impl Database {
         }
     }
 
-    pub fn create_otp(&self, target: &str, ttl_secs: i64) -> Result<String, String> {
-        use rand::{rngs::OsRng, RngCore};
-        let num = loop {
-            let mut buf = [0u8; 4];
-            OsRng.fill_bytes(&mut buf);
-            let r = u32::from_le_bytes(buf);
-            if r < 4_294_000_000 {
-                break r % 1_000_000;
-            }
-        };
-        let code = format!("{:06}", num);
-        let hash = blake3::hash(format!("{}:{}", target.trim(), code).as_bytes())
-            .to_hex()
-            .to_string();
+    pub fn create_otp_keyed(
+        &self,
+        target: &str,
+        ttl_secs: i64,
+        hash: &str,
+        code: String,
+    ) -> Result<String, String> {
         let expires = now_secs().saturating_add(ttl_secs.max(1));
         let t = target.trim();
 
@@ -767,13 +1083,22 @@ impl Database {
         Ok(code)
     }
 
-    pub fn verify_otp(&self, target: &str, code: &str) -> Result<bool, String> {
+    pub fn generate_otp_code() -> String {
+        use rand::{rngs::OsRng, RngCore};
+        let num = loop {
+            let mut buf = [0u8; 4];
+            OsRng.fill_bytes(&mut buf);
+            let r = u32::from_le_bytes(buf);
+            if r < 4_294_000_000 {
+                break r % 1_000_000;
+            }
+        };
+        format!("{:06}", num)
+    }
+
+    pub fn verify_otp_hash(&self, target: &str, candidate: &str) -> Result<bool, String> {
         let t = target.trim();
-        let c = code.trim();
         let now = now_secs();
-        let candidate = blake3::hash(format!("{}:{}", t, c).as_bytes())
-            .to_hex()
-            .to_string();
 
         match &self.backend {
             DbBackend::Sqlite(conn_m) => {
@@ -1107,20 +1432,16 @@ impl Database {
                     .map_err(|e| format!("Postgres query error: {}", e))?;
                 for row in rows {
                     let id: i64 = row.get(0);
-                    let data_str: String = row.get(1);
-                    if let Ok(mut val) = serde_json::from_str::<Value>(&data_str) {
-                        let mut changed = false;
-                        rekey_json_val(&mut val, old_sk, new_pk, &mut fields_rekeyed, &mut changed)?;
-                        if changed {
-                            let new_str = serde_json::to_string(&val)
-                                .map_err(|e| format!("JSON serialize error: {}", e))?;
-                            tx.execute(
-                                "UPDATE _ailanm_records SET data = $1 WHERE id = $2",
-                                &[&new_str, &id],
-                            )
-                            .map_err(|e| format!("Postgres update error: {}", e))?;
-                            rows_updated += 1;
-                        }
+                    let mut val: Value = row.get(1);
+                    let mut changed = false;
+                    rekey_json_val(&mut val, old_sk, new_pk, &mut fields_rekeyed, &mut changed)?;
+                    if changed {
+                        tx.execute(
+                            "UPDATE _ailanm_records SET data = $1 WHERE id = $2",
+                            &[&val, &id],
+                        )
+                        .map_err(|e| format!("Postgres update error: {}", e))?;
+                        rows_updated += 1;
                     }
                 }
                 tx.commit()
@@ -1214,16 +1535,22 @@ mod tests {
         assert_eq!(db.consume_reset_token(&tok).unwrap(), Some("alice@example.com".into()));
         assert_eq!(db.consume_reset_token(&tok).unwrap(), None);
 
-        let otp = db.create_otp("alice@example.com", 300).unwrap();
+        let auth = crate::auth::AuthEngine::new_ephemeral();
+        let otp = Database::generate_otp_code();
         assert_eq!(otp.len(), 6);
-        assert!(db.verify_otp("alice@example.com", &otp).unwrap());
-        assert!(!db.verify_otp("alice@example.com", &otp).unwrap());
+        let otp_mac = auth.otp_mac("alice@example.com", &otp);
+        db.create_otp_keyed("alice@example.com", 300, &otp_mac, otp.clone()).unwrap();
+        assert!(db.verify_otp_hash("alice@example.com", &auth.otp_mac("alice@example.com", &otp)).unwrap());
+        assert!(!db.verify_otp_hash("alice@example.com", &auth.otp_mac("alice@example.com", &otp)).unwrap());
 
-        let otp2 = db.create_otp("bob@example.com", 300).unwrap();
+        let otp2 = Database::generate_otp_code();
+        let otp2_mac = auth.otp_mac("bob@example.com", &otp2);
+        db.create_otp_keyed("bob@example.com", 300, &otp2_mac, otp2.clone()).unwrap();
+        let bad_mac = auth.otp_mac("bob@example.com", "000000");
         for _ in 0..5 {
-            assert!(!db.verify_otp("bob@example.com", "000000").unwrap());
+            assert!(!db.verify_otp_hash("bob@example.com", &bad_mac).unwrap());
         }
-        assert!(!db.verify_otp("bob@example.com", &otp2).unwrap());
+        assert!(!db.verify_otp_hash("bob@example.com", &otp2_mac).unwrap());
     }
 
     #[test]

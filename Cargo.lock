@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ailanm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "axum",
@@ -53,6 +53,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2",
+ "subtle",
  "tokio",
  "tokio-postgres-rustls",
  "ureq",

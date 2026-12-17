@@ -71,7 +71,7 @@ pub struct RuntimeState {
 
 impl RuntimeState {
     fn ws_hub(&self, path: &str) -> broadcast::Sender<String> {
-        let mut hubs = self.ws_hubs.lock().unwrap();
+        let mut hubs = self.ws_hubs.lock().unwrap_or_else(|e| e.into_inner());
         hubs.entry(path.to_string())
             .or_insert_with(|| {
                 let (tx, _) = broadcast::channel(256);
@@ -435,11 +435,14 @@ fn parse_cookies(hdrs: &HeaderMap) -> HashMap<String, String> {
 fn client_ip(hdrs: &HeaderMap, peer: SocketAddr, trust_proxy: bool) -> String {
     if trust_proxy || peer.ip().is_loopback() {
         if let Some(ip) = get_hdr(hdrs, "x-real-ip") {
-            return ip.trim().to_string();
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
         if let Some(xff) = get_hdr(hdrs, "x-forwarded-for") {
-            if let Some(first) = xff.split(',').next() {
-                return first.trim().to_string();
+            if let Some(rightmost) = xff.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
+                return rightmost.to_string();
             }
         }
     }
@@ -967,13 +970,16 @@ impl<'a> ExecCtx<'a> {
                 }
                 0x47 => {
                     let target = val_to_string(&self.eval_expr(&args[0])?);
-                    let code = self.state.db.create_otp(&target, 300)?;
+                    let code = crate::db::Database::generate_otp_code();
+                    let mac = self.state.auth.otp_mac(&target, &code);
+                    let code = self.state.db.create_otp_keyed(&target, 300, &mac, code)?;
                     Ok(Value::String(code))
                 }
                 0x48 => {
                     let target = val_to_string(&self.eval_expr(&args[0])?);
                     let code = val_to_string(&self.eval_expr(&args[1])?);
-                    let ok = self.state.db.verify_otp(&target, &code)?;
+                    let mac = self.state.auth.otp_mac(&target, &code);
+                    let ok = self.state.db.verify_otp_hash(&target, &mac)?;
                     Ok(Value::from(if ok { 1 } else { 0 }))
                 }
                 0x49 => {
@@ -1170,7 +1176,8 @@ impl<'a> ExecCtx<'a> {
             if let Some(end) = after.find("}}") {
                 let key = after[..end].trim();
                 let val_str = if key == "_csrf" {
-                    self.state.auth.issue_csrf()
+                    let sub_opt = (!self.session_user.is_empty()).then_some(self.session_user.as_str());
+                    self.state.auth.issue_csrf_for(sub_opt)
                 } else if key == "#1" {
                     esc_if(xss, &self.session_user)
                 } else if key == "#2" {
@@ -1295,7 +1302,8 @@ impl<'a> ExecCtx<'a> {
                     m
                 ));
                 if *method == 1 && self.state.app.csrf {
-                    let csrf = self.state.auth.issue_csrf();
+                    let sub_opt = (!self.session_user.is_empty()).then_some(self.session_user.as_str());
+                    let csrf = self.state.auth.issue_csrf_for(sub_opt);
                     self.html_body.push_str(&format!(
                         "<input type=\"hidden\" name=\"_csrf\" value=\"{}\">",
                         csrf
@@ -2424,6 +2432,16 @@ async fn handle_axum_request(
         .get("__Host-ailanm_sid")
         .or_else(|| cookies.get("ailanm_sid"))
         .cloned();
+    let claims_opt = match session_token.clone() {
+        Some(sid) => {
+            let st_auth = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || st_auth.auth.verify_session(&sid))
+                .await
+                .ok()
+                .flatten()
+        }
+        None => None,
+    };
     let has_session_cookie = session_token.is_some();
 
     if is_mutation && (is_form_post || has_session_cookie) && state.app.csrf {
@@ -2432,7 +2450,8 @@ async fn handle_axum_request(
             .map(|s| s.as_str())
             .or_else(|| get_hdr(&hdrs, "x-csrf-token"))
             .unwrap_or("");
-        if !state.auth.verify_csrf(tok) {
+        let csrf_sub = claims_opt.as_ref().map(|c| c.sub.as_str());
+        if !state.auth.verify_csrf_for(tok, csrf_sub) {
             let mut r = Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("403 Forbidden: Invalid or missing CSRF token"))
@@ -2460,9 +2479,6 @@ async fn handle_axum_request(
 
     let st_exec = Arc::clone(&state);
     let exec_res = tokio::task::spawn_blocking(move || {
-        let claims_opt = session_token
-            .as_deref()
-            .and_then(|sid| st_exec.auth.verify_session(sid));
         let session_user = claims_opt.as_ref().map(|c| c.sub.clone()).unwrap_or_default();
         let session_role = claims_opt.map(|c| c.role).unwrap_or_default();
         let mut ctx = ExecCtx {

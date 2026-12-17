@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub struct AuthEngine {
     session_key: Zeroizing<[u8; 32]>,
     csrf_key: Zeroizing<[u8; 32]>,
     blind_key: Zeroizing<[u8; 32]>,
+    otp_key: Zeroizing<[u8; 32]>,
     rate_map: Arc<Mutex<HashMap<String, Vec<i64>>>>,
     revoked_jtis: Arc<Mutex<HashMap<String, i64>>>,
     revoked_users: Arc<Mutex<HashMap<String, i64>>>,
@@ -54,10 +56,12 @@ impl AuthEngine {
         OsRng.fill_bytes(&mut *key);
         let csrf_key = Zeroizing::new(blake3::derive_key("AILanm::CSRF::v1", &*key));
         let blind_key = Zeroizing::new(blake3::derive_key("AILanm::BlindIndex::v1", &*key));
+        let otp_key = Zeroizing::new(blake3::derive_key("AILanm::OTP::v1", &*key));
         Self {
             session_key: key,
             csrf_key,
             blind_key,
+            otp_key,
             rate_map: Arc::new(Mutex::new(HashMap::new())),
             revoked_jtis: Arc::new(Mutex::new(HashMap::new())),
             revoked_users: Arc::new(Mutex::new(HashMap::new())),
@@ -88,10 +92,12 @@ impl AuthEngine {
 
         let csrf_key = Zeroizing::new(blake3::derive_key("AILanm::CSRF::v1", &*key));
         let blind_key = Zeroizing::new(blake3::derive_key("AILanm::BlindIndex::v1", &*key));
+        let otp_key = Zeroizing::new(blake3::derive_key("AILanm::OTP::v1", &*key));
         Ok(Self {
             session_key: key,
             csrf_key,
             blind_key,
+            otp_key,
             rate_map: Arc::new(Mutex::new(HashMap::new())),
             revoked_jtis: Arc::new(Mutex::new(HashMap::new())),
             revoked_users: Arc::new(Mutex::new(HashMap::new())),
@@ -115,6 +121,14 @@ impl AuthEngine {
             .map_err(|e| format!("Failed to re-wrap session_key_v1 with new key: {}", e))?;
         db.kv_set("session_key_v1", &rewrapped)?;
         Ok(true)
+    }
+
+    /// Compute a server-keyed BLAKE3 MAC for 6-digit OTPs so DB dumps cannot brute-force active codes.
+    pub fn otp_mac(&self, target: &str, code: &str) -> String {
+        let msg = format!("{}:{}", target.trim(), code.trim());
+        blake3::keyed_hash(&self.otp_key, msg.as_bytes())
+            .to_hex()
+            .to_string()
     }
 
     /// Compute a deterministic, dictionary-proof 128-bit keyed blind index (`bi_<32 hex>`).
@@ -299,19 +313,33 @@ impl AuthEngine {
         }
     }
 
-    /// Time-bounded signed CSRF token (valid for 2 hours).
-    pub fn issue_csrf(&self) -> String {
+    fn csrf_scope_tag(&self, session_sub: Option<&str>) -> String {
+        match session_sub.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sub) => {
+                let h = blake3::keyed_hash(&self.csrf_key, sub.as_bytes());
+                format!("u{}", &h.to_hex()[..16])
+            }
+            None => "anon".to_string(),
+        }
+    }
+
+    /// Time-bounded signed CSRF token (valid for 2 hours), bound to session identity when logged in.
+    pub fn issue_csrf_for(&self, session_sub: Option<&str>) -> String {
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
         let ts = now_secs();
         let body = format!("{}:{}", hex::encode(nonce), ts);
-        let mac = blake3::keyed_hash(&self.csrf_key, body.as_bytes());
+        let scope = self.csrf_scope_tag(session_sub);
+        let mac_input = format!("{}:{}", scope, body);
+        let mac = blake3::keyed_hash(&self.csrf_key, mac_input.as_bytes());
         format!("{}.{}", body, &mac.to_hex()[..32])
     }
 
-    pub fn verify_csrf(&self, token: &str) -> bool {
+    pub fn verify_csrf_for(&self, token: &str, session_sub: Option<&str>) -> bool {
         if let Some((body, sig)) = token.trim().split_once('.') {
-            let expected = blake3::keyed_hash(&self.csrf_key, body.as_bytes());
+            let scope = self.csrf_scope_tag(session_sub);
+            let mac_input = format!("{}:{}", scope, body);
+            let expected = blake3::keyed_hash(&self.csrf_key, mac_input.as_bytes());
             if !constant_time_eq(&expected.to_hex().as_bytes()[..32], sig.as_bytes()) {
                 return false;
             }
@@ -324,17 +352,21 @@ impl AuthEngine {
         }
         false
     }
+
+    /// Time-bounded signed CSRF token (anonymous scope, valid for 2 hours).
+    #[allow(dead_code)]
+    pub fn issue_csrf(&self) -> String {
+        self.issue_csrf_for(None)
+    }
+
+    #[allow(dead_code)]
+    pub fn verify_csrf(&self, token: &str) -> bool {
+        self.verify_csrf_for(token, None)
+    }
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }
 
 pub fn verify_hmac_sha256(secret: &str, payload: &str, sig_hex: &str) -> bool {
@@ -372,9 +404,15 @@ mod tests {
         engine.revoke_session(&tok);
         assert!(engine.verify_session(&tok).is_none());
 
-        let csrf = engine.issue_csrf();
-        assert!(engine.verify_csrf(&csrf));
-        assert!(!engine.verify_csrf("tampered.token"));
+        let csrf = engine.issue_csrf_for(None);
+        assert!(engine.verify_csrf_for(&csrf, None));
+        assert!(!engine.verify_csrf_for(&csrf, Some("user_42")));
+        assert!(!engine.verify_csrf_for("tampered.token", None));
+
+        let csrf_u1 = engine.issue_csrf_for(Some("user_42"));
+        assert!(engine.verify_csrf_for(&csrf_u1, Some("user_42")));
+        assert!(!engine.verify_csrf_for(&csrf_u1, Some("user_99")));
+        assert!(!engine.verify_csrf_for(&csrf_u1, None));
 
         assert!(engine.check_rate_limit("1.2.3.4", 2, 60));
         assert!(engine.check_rate_limit("1.2.3.4", 2, 60));

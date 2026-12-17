@@ -1,5 +1,5 @@
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
 use rand::{rngs::OsRng, RngCore};
@@ -185,7 +185,13 @@ pub fn seal_aiw(plaintext: &[u8], token_str: &str) -> Result<String, CryptoError
     OsRng.fill_bytes(&mut nonce_outer);
     let outer_cipher = XChaCha20Poly1305::new((&*master_key).into());
     let c_outer = outer_cipher
-        .encrypt(XNonce::from_slice(&nonce_outer), aont_pkg.as_slice())
+        .encrypt(
+            XNonce::from_slice(&nonce_outer),
+            Payload {
+                msg: aont_pkg.as_slice(),
+                aad: AIW_MAGIC.as_bytes(),
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)?;
 
     let mut final_bin = Vec::with_capacity(24 + c_outer.len());
@@ -212,7 +218,13 @@ pub fn unseal_aiw(aiw_text: &str, token_str: &str) -> Result<Zeroizing<Vec<u8>>,
     let outer_cipher = XChaCha20Poly1305::new((&*master_key).into());
     let aont_pkg = Zeroizing::new(
         outer_cipher
-            .decrypt(XNonce::from_slice(nonce_outer), c_outer)
+            .decrypt(
+                XNonce::from_slice(nonce_outer),
+                Payload {
+                    msg: c_outer,
+                    aad: AIW_MAGIC.as_bytes(),
+                },
+            )
             .map_err(|_| CryptoError::DecryptionFailed)?,
     );
     aont_unwrap(&aont_pkg)
@@ -240,15 +252,29 @@ pub fn seal_aiw_asymmetric(plaintext: &[u8], spk_str: &str) -> Result<String, Cr
         return Err(CryptoError::InvalidFormat("non-contributory X25519 key"));
     }
     let shared = Zeroizing::new(shared_secret.to_bytes());
-    let outer_key = Zeroizing::new(blake3::derive_key("AILanm::AIW2::AsymSeal::v1", &*shared));
+    let mut kdf_in = Zeroizing::new([0u8; 96]);
+    kdf_in[..32].copy_from_slice(&*shared);
+    kdf_in[32..64].copy_from_slice(eph_pk.as_bytes());
+    kdf_in[64..96].copy_from_slice(owner_pk.as_bytes());
+    let outer_key = Zeroizing::new(blake3::derive_key("AILanm::AIW2::AsymSeal::v1", &*kdf_in));
 
     let aont_pkg = aont_wrap(plaintext)?;
+
+    let mut aad = Vec::with_capacity(AIW2_MAGIC.len() + 32);
+    aad.extend_from_slice(AIW2_MAGIC.as_bytes());
+    aad.extend_from_slice(eph_pk.as_bytes());
 
     let mut nonce_outer = [0u8; 24];
     OsRng.fill_bytes(&mut nonce_outer);
     let outer_cipher = XChaCha20Poly1305::new((&*outer_key).into());
     let c_outer = outer_cipher
-        .encrypt(XNonce::from_slice(&nonce_outer), aont_pkg.as_slice())
+        .encrypt(
+            XNonce::from_slice(&nonce_outer),
+            Payload {
+                msg: aont_pkg.as_slice(),
+                aad: &aad,
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)?;
 
     let mut final_bin = Vec::with_capacity(32 + 24 + c_outer.len());
@@ -275,6 +301,7 @@ pub fn unseal_aiw_asymmetric(aiw_text: &str, ssk_str: &str) -> Result<Zeroizing<
     sk_arr.copy_from_slice(&sk_bytes);
     sk_bytes.zeroize();
     let owner_sk = StaticSecret::from(*sk_arr);
+    let owner_pk = PublicKey::from(&owner_sk);
 
     let raw_bin = from_braille_with_magic(aiw_text, AIW2_MAGIC)?;
     if raw_bin.len() < 32 + 24 + 16 {
@@ -291,12 +318,26 @@ pub fn unseal_aiw_asymmetric(aiw_text: &str, ssk_str: &str) -> Result<Zeroizing<
         return Err(CryptoError::DecryptionFailed);
     }
     let shared = Zeroizing::new(shared_secret.to_bytes());
-    let outer_key = Zeroizing::new(blake3::derive_key("AILanm::AIW2::AsymSeal::v1", &*shared));
+    let mut kdf_in = Zeroizing::new([0u8; 96]);
+    kdf_in[..32].copy_from_slice(&*shared);
+    kdf_in[32..64].copy_from_slice(eph_pk.as_bytes());
+    kdf_in[64..96].copy_from_slice(owner_pk.as_bytes());
+    let outer_key = Zeroizing::new(blake3::derive_key("AILanm::AIW2::AsymSeal::v1", &*kdf_in));
+
+    let mut aad = Vec::with_capacity(AIW2_MAGIC.len() + 32);
+    aad.extend_from_slice(AIW2_MAGIC.as_bytes());
+    aad.extend_from_slice(eph_pk.as_bytes());
 
     let outer_cipher = XChaCha20Poly1305::new((&*outer_key).into());
     let aont_pkg = Zeroizing::new(
         outer_cipher
-            .decrypt(XNonce::from_slice(nonce_outer), c_outer)
+            .decrypt(
+                XNonce::from_slice(nonce_outer),
+                Payload {
+                    msg: c_outer,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| CryptoError::DecryptionFailed)?,
     );
     aont_unwrap(&aont_pkg)
@@ -380,13 +421,27 @@ pub fn vault_seal(pk_str: &str, plaintext: &[u8]) -> Result<String, CryptoError>
         return Err(CryptoError::InvalidFormat("non-contributory X25519 key"));
     }
     let shared = Zeroizing::new(shared_secret.to_bytes());
-    let sym_key = Zeroizing::new(blake3::derive_key("AILanm::VAULT1::v1", &*shared));
+    let mut kdf_in = Zeroizing::new([0u8; 96]);
+    kdf_in[..32].copy_from_slice(&*shared);
+    kdf_in[32..64].copy_from_slice(eph_pk.as_bytes());
+    kdf_in[64..96].copy_from_slice(owner_pk.as_bytes());
+    let sym_key = Zeroizing::new(blake3::derive_key("AILanm::VAULT1::v1", &*kdf_in));
+
+    let mut aad = Vec::with_capacity(VAULT_MAGIC.len() + 32);
+    aad.extend_from_slice(VAULT_MAGIC.as_bytes());
+    aad.extend_from_slice(eph_pk.as_bytes());
 
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
     let cipher = XChaCha20Poly1305::new((&*sym_key).into());
     let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), plaintext)
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)?;
 
     Ok(format!(
@@ -418,6 +473,7 @@ pub fn vault_open(sk_str: &str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, Cryp
     sk_arr.copy_from_slice(&sk_bytes);
     sk_bytes.zeroize();
     let owner_sk = StaticSecret::from(*sk_arr);
+    let owner_pk = PublicKey::from(&owner_sk);
 
     let epk_bytes = hex::decode(parts[1]).map_err(|_| CryptoError::InvalidFormat("bad epk"))?;
     let nonce_bytes = hex::decode(parts[2]).map_err(|_| CryptoError::InvalidFormat("bad nonce"))?;
@@ -434,11 +490,25 @@ pub fn vault_open(sk_str: &str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, Cryp
         return Err(CryptoError::DecryptionFailed);
     }
     let shared = Zeroizing::new(shared_secret.to_bytes());
-    let sym_key = Zeroizing::new(blake3::derive_key("AILanm::VAULT1::v1", &*shared));
+    let mut kdf_in = Zeroizing::new([0u8; 96]);
+    kdf_in[..32].copy_from_slice(&*shared);
+    kdf_in[32..64].copy_from_slice(eph_pk.as_bytes());
+    kdf_in[64..96].copy_from_slice(owner_pk.as_bytes());
+    let sym_key = Zeroizing::new(blake3::derive_key("AILanm::VAULT1::v1", &*kdf_in));
+
+    let mut aad = Vec::with_capacity(VAULT_MAGIC.len() + 32);
+    aad.extend_from_slice(VAULT_MAGIC.as_bytes());
+    aad.extend_from_slice(eph_pk.as_bytes());
 
     let cipher = XChaCha20Poly1305::new((&*sym_key).into());
     let pt = cipher
-        .decrypt(XNonce::from_slice(&nonce_bytes), ct_bytes.as_slice())
+        .decrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: ct_bytes.as_slice(),
+                aad: &aad,
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)?;
 
     Ok(Zeroizing::new(pt))
