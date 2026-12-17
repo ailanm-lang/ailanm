@@ -2902,7 +2902,36 @@ pub fn default_pid_file_for_input(input: &Path) -> PathBuf {
     input.with_extension("pid")
 }
 
+/// Best-effort OS-level process memory hardening:
+/// - Disables core dumps & non-root ptrace (`PR_SET_DUMPABLE = 0`)
+/// - Attempts `mlockall(MCL_CURRENT | MCL_FUTURE)` so RAM is not paged to disk swap
+///   (best-effort: if `RLIMIT_MEMLOCK` is capped on shared VPS, server continues normally).
+pub fn harden_process_memory() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    }
+    #[cfg(unix)]
+    {
+        let _ = rustix::mm::mlockall(
+            rustix::mm::MlockAllFlags::CURRENT | rustix::mm::MlockAllFlags::FUTURE,
+        );
+    }
+}
+
+pub fn build_router(
+    shared: Arc<RuntimeState>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Router {
+    Router::new()
+        .route("/", any(handle_axum_request))
+        .route("/*path", any(handle_axum_request))
+        .layer(axum::Extension(shutdown_rx))
+        .with_state(shared)
+}
+
 pub fn serve(state: RuntimeState, addr: &str) -> Result<(), String> {
+    harden_process_memory();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -3003,11 +3032,7 @@ pub fn serve(state: RuntimeState, addr: &str) -> Result<(), String> {
             });
         }
 
-        let app = Router::new()
-            .route("/", any(handle_axum_request))
-            .route("/*path", any(handle_axum_request))
-            .layer(axum::Extension(shutdown_rx))
-            .with_state(Arc::clone(&shared));
+        let app = build_router(Arc::clone(&shared), shutdown_rx);
 
         println!(
             "[OK] AILanm Async Runtime (HTTP + WebSocket + SSE) listening on http://{}",
@@ -3411,5 +3436,185 @@ mod tests {
         assert!(is_blocked_ip("198.18.0.1".parse().unwrap()));
         assert!(is_blocked_ip("203.0.113.5".parse().unwrap()));
         assert!(is_blocked_ip("64:ff9b::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn harden_process_memory_does_not_panic() {
+        harden_process_memory();
+    }
+
+    #[test]
+    fn e2e_http_auth_csrf_cookie_vault_and_ratelimit() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::{Method, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (pk, sk) = crate::crypto::generate_vault_keypair();
+        let pk_hex = hex::encode(pk.as_bytes());
+        let src = format!(
+            "◈IR1|\
+            ⌘01:hex:453245|\
+            ⌘02[1,1,hex:{pk_hex}]|\
+            ⌘10[hex:2F]{{⌘2A(hex:2F6C6F67696E,1)[⌘2B(hex:75,hex:55,1);⌘2D(hex:476F,1)]}}|\
+            ⌘11[hex:2F6C6F67696E]{{⌘42(#0.hex:75,hex:61646D696E);⌘27(hex:2F6D65)}}|\
+            ⌘10[hex:2F6D65]{{⌘23(#1);⌘23(#2);⌘2A(hex:2F73617665,1)[⌘2B(hex:6D7367,hex:4D,1);⌘2D(hex:53,1)]}}|\
+            ⌘11[hex:2F73617665]{{$0=⌘4F(#0.hex:6D7367);$1=⌘4B(#0.hex:6D7367);⌘51(hex:6E6F746573,{{hex:736563:$0,hex:6269:$1}});⌘90({{hex:6F6B:1,hex:6269:$1}})}}|\
+            ⌘11[hex:2F6C6F676F7574]{{⌘43();⌘90({{hex:6F7574:1}})}}"
+        );
+        let app = crate::ir::parse_ir1(&src).expect("valid IR1");
+        let db = crate::db::Database::open(":memory:").expect("sqlite memory");
+        let auth = crate::auth::AuthEngine::new_ephemeral();
+        let state = Arc::new(RuntimeState {
+            app,
+            db: db.clone(),
+            auth,
+            bridges: crate::bridge::BridgeRegistry::default(),
+            assets_dir: None,
+            uploads_dir: None,
+            ws_hubs: Mutex::new(HashMap::new()),
+            config: RuntimeConfig {
+                rate_get: 20,
+                rate_post: 10,
+                ..RuntimeConfig::default()
+            },
+        });
+        let (_sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let router = build_router(Arc::clone(&state), sd_rx);
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+
+        let extract_csrf = |html: &str| -> String {
+            let marker = "name=\"_csrf\" value=\"";
+            let start = html.find(marker).expect("csrf hidden input") + marker.len();
+            let end = html[start..].find('"').unwrap() + start;
+            html[start..end].to_string()
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. GET / -> 200 + security headers + anon _csrf
+            let mut req = Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let csp = resp.headers().get("content-security-policy").unwrap().to_str().unwrap();
+            assert!(csp.contains("nonce-"));
+            assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+            assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+            let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            let anon_csrf = extract_csrf(&body);
+
+            // 2. POST /login without CSRF -> 403
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("u=alice"))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+            // 3. POST /login with valid anon CSRF -> 302 + Set-Cookie (also verify Same-Origin works)
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/login")
+                .header("host", "127.0.0.1:50000")
+                .header("origin", "http://127.0.0.1:50000")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("u=alice&_csrf={}", anon_csrf)))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+            assert!(set_cookie.contains("ailanm_sid=") && set_cookie.contains("HttpOnly"));
+            let cookie_kv = set_cookie.split(';').next().unwrap().to_string();
+
+            // 4. GET /me with session cookie -> shows user + role + session-bound _csrf
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri("/me")
+                .header("cookie", &cookie_kv)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let me_body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            assert!(me_body.contains("alice") && me_body.contains("admin"));
+            let sess_csrf = extract_csrf(&me_body);
+
+            // 5. POST /save with anon_csrf while authenticated -> 403
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/save")
+                .header("cookie", &cookie_kv)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("msg=topsecret&_csrf={}", anon_csrf)))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+            // 6. POST /save with session-bound CSRF -> 200, VAULT1 stored in SQLite & decryptable offline
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/save")
+                .header("host", "127.0.0.1:50000")
+                .header("origin", "http://127.0.0.1:50000")
+                .header("cookie", &cookie_kv)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("msg=topsecret&_csrf={}", sess_csrf)))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let rows = db.select("notes", &serde_json::Map::new()).unwrap();
+            assert_eq!(rows.len(), 1);
+            let sealed_sec = rows[0]["sec"].as_str().unwrap();
+            assert!(sealed_sec.starts_with(crate::crypto::VAULT_MAGIC));
+            let pt = crate::crypto::vault_open(&sk, sealed_sec).unwrap();
+            assert_eq!(pt.as_slice(), b"topsecret");
+
+            // 7. POST /logout -> revokes session, subsequent GET /me is unauthenticated
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/logout")
+                .header("host", "127.0.0.1:50000")
+                .header("origin", "http://127.0.0.1:50000")
+                .header("cookie", &cookie_kv)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={}", sess_csrf)))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri("/me")
+                .header("cookie", &cookie_kv)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            let post_logout = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            assert!(!post_logout.contains("alice"));
+
+            // 8. Rate limit returns 429 after exhausting budget
+            let mut got_429 = false;
+            for _ in 0..25 {
+                let mut req = Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap();
+                req.extensions_mut().insert(ConnectInfo(peer));
+                let resp = router.clone().oneshot(req).await.unwrap();
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                    got_429 = true;
+                    break;
+                }
+            }
+            assert!(got_429, "expected 429 Too Many Requests after rate limit");
+        });
     }
 }

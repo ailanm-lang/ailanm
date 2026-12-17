@@ -10,7 +10,7 @@
 
 <p>
   <strong>What if your AI agent could build and package your entire production backend without ever seeing a secret —<br>
-  and even a compromised server couldn't read your source code or database?</strong>
+  and your source code, credentials, and user PII stayed encrypted at rest across disks, repos, CI, and database backups?</strong>
 </p>
 
 <p>
@@ -28,7 +28,7 @@
   <a href="#documentation">Docs</a>
 </p>
 
-<sub>Zero <code>unsafe</code> Rust · Single static binary · Memory zeroized (<code>0x00</code>) before <code>bind()</code> · Works standalone or behind Nginx, Caddy, Traefik &amp; Cloudflare Tunnel</sub>
+<sub>Zero <code>unsafe</code> Rust · Single static binary · Memory zeroized (<code>0x00</code>) before <code>bind()</code> · OS dump/swap hardening · Works standalone or behind Nginx, Caddy, Traefik &amp; Cloudflare Tunnel</sub>
 
 </div>
 
@@ -157,6 +157,17 @@ ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 ```
 
 Works **standalone** or behind **Nginx, Caddy, Traefik, Cloudflare Tunnel, or AWS ALB** (loopback proxies are trusted automatically; pass `--trust-proxy` for remote/Docker/tunnel proxies).
+
+---
+
+## Server Security Tiers (Standard VPS vs. Confidential VM)
+
+AILanm works out of the box on any server — the level of active-RAM protection scales automatically with your underlying hardware:
+
+| Deployment Environment | At-Rest & Boot Secrets | Active Runtime RAM |
+| :--- | :--- | :--- |
+| **Standard VPS / Bare Metal** | Encrypted `◈AIW2` & `◈VAULT1`; boot key zeroized (`0x00`) before `bind()` | OS-level hardening (`PR_SET_DUMPABLE=0` disables core dumps/`ptrace`; best-effort `mlockall` keeps secrets out of swap). Like every web server (Rust, Go, Node, Python), software alone cannot hide active RAM from a `root` attacker — **this is normal**. |
+| **Confidential VM (`AMD SEV-SNP` / `Intel TDX`)** | Same zero-plaintext & zeroized boot guarantees | **Hardware-encrypted RAM** with **zero code changes** — run the exact same static binary on a Confidential VM (e.g., VPSBG, GCP, AWS, Azure) and even the host hypervisor/admin cannot read active RAM. |
 
 ---
 

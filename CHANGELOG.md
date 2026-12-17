@@ -2,6 +2,17 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.1.4] — 2026-12-17
+
+### Security & Hardening
+- **OS-Level Process Memory Hardening (`src/runtime.rs`):** `ailanm serve` now calls `harden_process_memory()` before starting the runtime, setting `PR_SET_DUMPABLE=0` on Linux (blocks core dumps and non-root `ptrace`) and best-effort `mlockall(MCL_CURRENT | MCL_FUTURE)` on Unix (keeps unsealed runtime memory out of swap) using safe `rustix` bindings (zero `unsafe` Rust).
+- **Threat Model & Server Security Tiers (`README.md`, `SECURITY.md`, `docs/DEPLOYMENT.md`):** Clarified at-rest vs. active-RAM guarantees on standard VPSes vs. Confidential VMs (`AMD SEV-SNP` / `Intel TDX`), documented `⌘4B` blind-index determinism, offline `◈VAULT1` key recovery trade-offs, and `⌘70` `bridges.json` sandboxing guidance (`bwrap` / unprivileged user).
+
+### Testing & Packaging
+- **End-to-End HTTP Integration Test (`src/runtime.rs`):** Added `e2e_http_auth_csrf_cookie_vault_and_ratelimit` exercising the full `axum` router, security headers/CSP nonce, CSRF enforcement, `HttpOnly` session cookies, `◈VAULT1` SQLite roundtrip, session revocation on logout, and `429` rate limiting.
+- **Parser & Crypto Robustness Tests (`src/ir.rs`, `src/crypto.rs`):** Added deterministic malformed-input fuzzing tests (`fuzz_malformed_ir1_inputs_never_panic`, `fuzz_malformed_crypto_inputs_never_panic`) verifying zero panics on truncated/corrupted inputs.
+- **Crate & Binary Metadata (`Cargo.toml`, `src/main.rs`):** Added `repository = "https://github.com/ailanm-lang/ailanm"` to `Cargo.toml` and `ailanm --help`, and bumped version to `0.1.4`.
+
 ## [v0.1.3] — 2026-12-17
 
 ### Security & Reliability

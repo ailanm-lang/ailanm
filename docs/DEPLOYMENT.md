@@ -100,3 +100,10 @@ ailanm rekey -i app.aiw -o app_new.aiw --db data.db
 # Rotate live database ◈VAULT1 records from old Vault SK to a new Vault PK (zero downtime)
 ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 ```
+
+---
+
+## 6. Server Security Tiers & External Bridges
+
+- **Standard VPS vs. Confidential VM:** On a standard Linux VPS, `ailanm serve` automatically enables `PR_SET_DUMPABLE=0` (blocks core dumps and non-root `ptrace`) and best-effort `mlockall` (keeps secrets out of swap). If you need hardware-level protection of active RAM even from the host hypervisor, deploy the exact same static binary on a **Confidential VM (`AMD SEV-SNP` / `Intel TDX`)** — no code changes required.
+- **External Bridges (`bridges.json`):** `⌘70` subprocesses run with a cleared environment, 30s timeout, and 4 MB output cap, but without filesystem/network namespaces. Only register trusted scripts, or wrap commands with `bubblewrap` (`bwrap`) / a dedicated unprivileged user.

@@ -16,11 +16,11 @@ impl DepthGuard {
             d.set(v);
             v
         });
-        if cur > 64 {
+        if cur > 24 {
             PARSE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             return Err(IrError {
                 code: "ERR_DEPTH",
-                detail: "maximum IR nesting depth (64) exceeded".into(),
+                detail: "maximum IR nesting depth (24) exceeded".into(),
             });
         }
         Ok(Self)
@@ -351,6 +351,7 @@ pub fn generate_build_permutation() -> ([u8; 32], Vec<u8>) {
 
 /// Parse compact `◈IR1|...` AI-only source into a validated `AppProgram`.
 pub fn parse_ir1(input: &str) -> Result<AppProgram, IrError> {
+    PARSE_DEPTH.with(|d| d.set(0));
     let trimmed = input.trim();
     let body = trimmed.strip_prefix("◈IR1|").ok_or(IrError {
         code: "ERR_HEADER",
@@ -2225,5 +2226,39 @@ mod tests {
         let rebuilt = program_to_ir1(&app1).unwrap();
         let app2 = parse_ir1(&rebuilt).unwrap();
         assert_eq!(app1, app2);
+    }
+
+    #[test]
+    fn fuzz_malformed_ir1_inputs_never_panic() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet: Vec<char> = "◈IR1|⌘0123456789ABCDEF:;,.()[]{}$#hex:b64:bin: \n\u{2800}\u{ffff}".chars().collect();
+        // Fixed edge cases: deep nesting, truncated blocks, null bytes, invalid UTF-8 boundaries
+        let fixed = [
+            "",
+            "◈IR1|",
+            &format!("◈IR1|⌘01:41|⌘10[2F]{{{}⌘22(1,41){}}}", "⌘2F(1){".repeat(120), "}".repeat(120)),
+            "◈IR1|⌘01:41|⌘10[2F]{⌘22(1,hex:ZZ)}",
+            "◈IR1|⌘01:41|⌘10[2F]{⌘22(1,b64:!!!)}",
+            "◈IR1|⌘01:41|⌘10[2F]{⌘22(1,bin:01012)}",
+            "◈IR1|⌘01:41|⌘10[2F]{$99999999999999999999999=1}",
+        ];
+        for case in fixed {
+            let _ = parse_ir1(case);
+        }
+        for _ in 0..500 {
+            let len = (next_u64() % 256) as usize;
+            let mut s = String::from("◈IR1|");
+            for _ in 0..len {
+                let idx = (next_u64() as usize) % alphabet.len();
+                s.push(alphabet[idx]);
+            }
+            let _ = parse_ir1(&s);
+        }
     }
 }

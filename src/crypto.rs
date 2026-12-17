@@ -586,4 +586,54 @@ mod tests {
         let unwrapped = unwrap_secret_with_key(&wk, &wrapped).unwrap();
         assert_eq!(unwrapped.as_slice(), b"session_secret_32_bytes_12345678");
     }
+
+    #[test]
+    fn fuzz_malformed_crypto_inputs_never_panic() {
+        let tok = generate_master_token();
+        let (_spk, ssk) = generate_seal_keypair();
+        let (_pk, sk) = generate_vault_keypair();
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let edge_aiw = [
+            "",
+            "◈AIW1",
+            "◈AIW2",
+            "◈AIW1\n",
+            "◈AIW2\n⠀",
+            "◈AIW1\nnot-braille",
+        ];
+        for case in edge_aiw {
+            assert!(unseal_aiw_auto(case, &tok).is_err());
+            assert!(unseal_aiw_auto(case, &ssk).is_err());
+        }
+
+        let edge_vault = [
+            "",
+            "◈VAULT1",
+            "◈VAULT1:aa:bb:cc",
+            "◈VAULT1:zzzz:zzzz:zzzz",
+        ];
+        for case in edge_vault {
+            assert!(vault_open(&sk, case).is_err());
+        }
+
+        for _ in 0..300 {
+            let len = (next_u64() % 160) as usize;
+            let mut aiw1 = String::from("◈AIW1\n");
+            let mut aiw2 = String::from("◈AIW2\n");
+            for _ in 0..len {
+                let g = char::from_u32(0x2800 + ((next_u64() & 0xff) as u32)).unwrap();
+                aiw1.push(g);
+                aiw2.push(g);
+            }
+            assert!(unseal_aiw_auto(&aiw1, &tok).is_err());
+            assert!(unseal_aiw_auto(&aiw2, &ssk).is_err());
+        }
+    }
 }

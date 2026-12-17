@@ -12,7 +12,12 @@ use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(name = "ailanm", version, about = "AILanm — AI-Only Web Language & Cryptographic Engine")]
+#[command(
+    name = "ailanm",
+    version,
+    about = "AILanm — AI-Only Web Language & Cryptographic Engine",
+    after_help = "Repository: https://github.com/ailanm-lang/ailanm"
+)]
 struct Cli {
     /// Emit machine-readable JSON output (ideal for AI agents and CI)
     #[arg(long, global = true, default_value_t = false)]
