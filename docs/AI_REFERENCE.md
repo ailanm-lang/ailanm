@@ -168,7 +168,7 @@ Every dynamic route response enforces HSTS preload, `X-Frame-Options: DENY`, `X-
   - `ailanm rekey-vault [--db data.db | --pg <dsn>] --new-pk <ailanm_pk_...>` — Prompt for old `ailanm_sk_...`, zeroize it, and idempotently re-encrypt all `◈VAULT1` fields in a live DB with zero downtime.
 - **Zero-Downtime Rolling Restarts (Default ON):** On Unix, `ailanm serve app.aiw ...` enables `SO_REUSEPORT` and automatic PID handover (`<input>.pid`, e.g. `app.pid`) **by default**. Starting a new `ailanm serve` instance binds the port first, atomically updates the PID file, and sends `SIGTERM` to the previous PID so it drains in-flight requests and checkpoints SQLite WAL with zero `502` downtime and zero user logouts. Override the path with `--pid-file <PATH>`, or disable with `--no-pid-file` / `--no-reuse-port`.
 - **Secret Boot Flags (`serve` / `unseal`):** Supports `--token-stdin`, `--token-file <PATH>` (e.g. systemd credentials / `0400` root file), and `--token-env <VAR>` alongside interactive TTY prompt.
-- **Machine-Readable CLI (`--json`):** Pass `--json` to `init`, `seal-keypair`, `check`, `test`, or `rekey-vault` for structured JSON output.
+- **Machine-Readable CLI (`--json`):** Pass `--json` to `init`, `seal-keypair`, `check`, `test`, `rekey`, `rekey-vault`, or `serve --daemon` for structured JSON output (including structured `{"ok":false,"error":"..."}` errors).
 - **Direct `◈IR1` Recovery (`unseal --ir1`):** `ailanm unseal -i app.aiw --ir1` reconstructs clean, valid `◈IR1` source directly (always emitting `hex:` / `b64:` prefixes).
 - **CORS & Static Caching:** Setting `--cors-origin` automatically enables `OPTIONS` preflight (`204`) + `Vary: Origin`. Static `/assets/` and `/uploads/` automatically emit `ETag` and serve `304 Not Modified`.
 

@@ -219,7 +219,7 @@ enum Commands {
         /// Trust X-Real-IP / X-Forwarded-For / X-Forwarded-Proto from non-loopback proxies
         #[arg(long, default_value_t = false)]
         trust_proxy: bool,
-        /// Allow outbound ⌘71 HTTP fetches to private, loopback, or link-local IPs
+        /// Allow outbound ⌘71 HTTP fetches and ⌘72 SMTP relays to private, loopback, or link-local IPs
         #[arg(long, default_value_t = false)]
         allow_private_fetch: bool,
         /// Use ephemeral RAM-only session key (logs out users on restart; default is DB-wrapped persistent key)
@@ -360,6 +360,7 @@ fn spawn_daemon_serve(
     token_stdin: bool,
     token_file: &Option<PathBuf>,
     token_env: &Option<String>,
+    json_out: bool,
 ) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -447,19 +448,44 @@ fn spawn_daemon_serve(
             Ok(None) => {
                 let txt = read_log_tail();
                 if txt.contains("listening on http://") {
-                    println!(
-                        "[OK] AILanm daemon started (PID {}, log: {}).",
-                        pid,
-                        log_path.display()
-                    );
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "pid": pid,
+                                "log": log_path.display().to_string(),
+                                "ready": true,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "[OK] AILanm daemon started (PID {}, log: {}).",
+                            pid,
+                            log_path.display()
+                        );
+                    }
                     return Ok(());
                 }
                 if std::time::Instant::now() >= deadline {
-                    eprintln!(
-                        "[WARN] AILanm daemon spawned (PID {}, log: {}), but readiness was not confirmed within 5s; check the log file.",
-                        pid,
-                        log_path.display()
-                    );
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "pid": pid,
+                                "log": log_path.display().to_string(),
+                                "ready": false,
+                                "warning": "readiness not confirmed within 5s; check log file",
+                            })
+                        );
+                    } else {
+                        eprintln!(
+                            "[WARN] AILanm daemon spawned (PID {}, log: {}), but readiness was not confirmed within 5s; check the log file.",
+                            pid,
+                            log_path.display()
+                        );
+                    }
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1026,6 +1052,7 @@ fn run() -> Result<(), String> {
                     token_stdin,
                     &token_file,
                     &token_env,
+                    json_out,
                 );
             }
             let aiw = fs::read_to_string(&input)

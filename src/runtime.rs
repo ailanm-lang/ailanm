@@ -286,6 +286,11 @@ fn is_forbidden_set_header(name: &str) -> bool {
             | "cache-control"
             | "location"
             | "refresh"
+            | "content-security-policy-report-only"
+            | "referrer-policy"
+            | "permissions-policy"
+            | "access-control-allow-methods"
+            | "access-control-allow-headers"
     )
 }
 
@@ -492,16 +497,17 @@ fn parse_cookies(hdrs: &HeaderMap) -> HashMap<String, String> {
 
 fn client_ip(hdrs: &HeaderMap, peer: SocketAddr, trust_proxy: bool) -> String {
     if trust_proxy || peer.ip().is_loopback() {
-        if let Some(ip) = get_hdr(hdrs, "x-real-ip") {
-            let trimmed = ip.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+        if let Some(parsed) =
+            get_hdr(hdrs, "x-real-ip").and_then(|ip| ip.trim().parse::<IpAddr>().ok())
+        {
+            return parsed.to_string();
         }
-        if let Some(xff) = get_hdr(hdrs, "x-forwarded-for") {
-            if let Some(rightmost) = xff.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
-                return rightmost.to_string();
-            }
+        if let Some(parsed) = get_hdr(hdrs, "x-forwarded-for").and_then(|xff| {
+            xff.rsplit(',')
+                .map(str::trim)
+                .find_map(|s| s.parse::<IpAddr>().ok())
+        }) {
+            return parsed.to_string();
         }
     }
     peer.ip().to_string()
@@ -611,14 +617,17 @@ fn apply_common_security_headers(
     resp: &mut Response<Body>,
     csp_nonce: Option<&str>,
     no_store: bool,
+    is_https: bool,
     csp_allow: &str,
     cors_origin: &str,
 ) {
-    add_hdr_resp(
-        resp,
-        "Strict-Transport-Security",
-        "max-age=63072000; includeSubDomains; preload",
-    );
+    if is_https {
+        add_hdr_resp(
+            resp,
+            "Strict-Transport-Security",
+            "max-age=63072000; includeSubDomains; preload",
+        );
+    }
     add_hdr_resp(resp, "X-Content-Type-Options", "nosniff");
     add_hdr_resp(resp, "X-Frame-Options", "DENY");
     add_hdr_resp(resp, "Referrer-Policy", "same-origin");
@@ -696,11 +705,13 @@ fn decode_static_rel_path(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_static_dir(
     base_dir: &Path,
     rel_path: &str,
     hdrs: &HeaderMap,
     is_uploads: bool,
+    is_https: bool,
     csp_allow: &str,
     cors_origin: &str,
 ) -> Option<Response<Body>> {
@@ -730,7 +741,7 @@ fn serve_static_dir(
                 .ok()?;
             add_hdr_resp(&mut resp, "ETag", &etag);
             add_hdr_resp(&mut resp, "Cache-Control", "public, max-age=86400");
-            apply_common_security_headers(&mut resp, None, false, csp_allow, cors_origin);
+            apply_common_security_headers(&mut resp, None, false, is_https, csp_allow, cors_origin);
             if is_uploads {
                 add_hdr_resp(&mut resp, "Content-Security-Policy", "default-src 'none'; sandbox");
             }
@@ -785,7 +796,7 @@ fn serve_static_dir(
                         if force_attachment || mime == "application/octet-stream" || (is_uploads && mime == "image/svg+xml") {
                             add_hdr_resp(&mut resp, "Content-Disposition", "attachment");
                         }
-                        apply_common_security_headers(&mut resp, None, false, csp_allow, cors_origin);
+                        apply_common_security_headers(&mut resp, None, false, is_https, csp_allow, cors_origin);
                         if is_uploads {
                             add_hdr_resp(&mut resp, "Content-Security-Policy", "default-src 'none'; sandbox");
                         }
@@ -810,7 +821,7 @@ fn serve_static_dir(
             .body(Body::from("413 File too large for full read; use HTTP Range requests"))
             .ok()?;
         add_hdr_resp(&mut r, "Accept-Ranges", "bytes");
-        apply_common_security_headers(&mut r, None, false, csp_allow, cors_origin);
+        apply_common_security_headers(&mut r, None, false, is_https, csp_allow, cors_origin);
         return Some(r);
     }
     let bytes = fs::read(&target_canon).ok()?;
@@ -825,7 +836,7 @@ fn serve_static_dir(
     if force_attachment || mime == "application/octet-stream" || (is_uploads && mime == "image/svg+xml") {
         add_hdr_resp(&mut resp, "Content-Disposition", "attachment");
     }
-    apply_common_security_headers(&mut resp, None, false, csp_allow, cors_origin);
+    apply_common_security_headers(&mut resp, None, false, is_https, csp_allow, cors_origin);
     if is_uploads {
         add_hdr_resp(&mut resp, "Content-Security-Policy", "default-src 'none'; sandbox");
     }
@@ -2244,6 +2255,21 @@ fn expr_uses_session(expr: &Expr) -> bool {
     }
 }
 
+fn template_uses_session(tpl: &str) -> bool {
+    let mut rest = tpl;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        if matches!(after[..end].trim(), "#1" | "#2") {
+            return true;
+        }
+        rest = &after[end + 2..];
+    }
+    false
+}
+
 fn stmts_use_session(stmts: &[Stmt], fns: &[crate::ir::UserFn], depth: usize) -> bool {
     if depth > 16 {
         return false;
@@ -2265,9 +2291,10 @@ fn stmts_use_session(stmts: &[Stmt], fns: &[crate::ir::UserFn], depth: usize) ->
             | Stmt::ReturnJson(e)
             | Stmt::RevokeUserSessions(e)
             | Stmt::WsSend { msg: e, .. } => expr_uses_session(e),
+            Stmt::ClearSession => true,
             Stmt::CustomHtml(e) => {
                 expr_uses_session(e)
-                    || matches!(e, Expr::HexStr(t) if t.contains("{{#1}}") || t.contains("{{#2}}"))
+                    || matches!(e, Expr::HexStr(t) if template_uses_session(t))
             }
             Stmt::Card { title, body } => {
                 expr_uses_session(title) || stmts_use_session(body, fns, depth + 1)
@@ -2565,7 +2592,7 @@ async fn handle_axum_request(
             "Content-Type, Authorization, X-CSRF-Token",
         );
         add_hdr_resp(&mut r, "Access-Control-Max-Age", "86400");
-        apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+        apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
         return r;
     }
 
@@ -2582,7 +2609,7 @@ async fn handle_axum_request(
             .body(Body::from("429 Too Many Requests"))
             .unwrap();
         add_hdr_resp(&mut r, "Retry-After", "60");
-        apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+        apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
         return r;
     }
 
@@ -2593,7 +2620,7 @@ async fn handle_axum_request(
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("403 Forbidden: Cross-Origin WebSocket blocked"))
                 .unwrap();
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             return r;
         }
         if let Some((route, path_params)) = match_route(&state.app.routes, "WS", &url_str) {
@@ -2624,7 +2651,7 @@ async fn handle_axum_request(
                     .status(StatusCode::UNAUTHORIZED)
                     .body(Body::from("401 Unauthorized: Authenticated session required for WebSocket"))
                     .unwrap();
-                apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+                apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
                 return r;
             }
             let session_user = claims_opt.as_ref().map(|c| c.sub.clone()).unwrap_or_default();
@@ -2633,7 +2660,8 @@ async fn handle_axum_request(
             let ws_session_token = if session_jti.is_empty() { None } else { sid_opt };
             let rt_clone = route.clone();
             let st_clone = Arc::clone(&state);
-            let ws_path = url_str.split('?').next().unwrap_or("/").to_string();
+            let raw_ws_path = url_str.split('?').next().unwrap_or("/");
+            let ws_path = format!("/{}", split_path_segs(raw_ws_path).join("/"));
             let mut ws_headers = HashMap::new();
             for (k, v) in hdrs.iter() {
                 if let Ok(vs) = v.to_str() {
@@ -2673,7 +2701,7 @@ async fn handle_axum_request(
                 let csp_cl = csp_allow.clone();
                 let cors_cl = cors_origin.clone();
                 if let Ok(Some(mut resp)) = tokio::task::spawn_blocking(move || {
-                    serve_static_dir(&d, &r_rel, &h_cl, false, &csp_cl, &cors_cl)
+                    serve_static_dir(&d, &r_rel, &h_cl, false, is_https, &csp_cl, &cors_cl)
                 })
                 .await
                 {
@@ -2692,7 +2720,7 @@ async fn handle_axum_request(
                 let csp_cl = csp_allow.clone();
                 let cors_cl = cors_origin.clone();
                 if let Ok(Some(mut resp)) = tokio::task::spawn_blocking(move || {
-                    serve_static_dir(&d, &r_rel, &h_cl, true, &csp_cl, &cors_cl)
+                    serve_static_dir(&d, &r_rel, &h_cl, true, is_https, &csp_cl, &cors_cl)
                 })
                 .await
                 {
@@ -2712,7 +2740,7 @@ async fn handle_axum_request(
                 .status(StatusCode::NOT_FOUND)
                 .body(Body::from("404 Not Found"))
                 .unwrap();
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             return r;
         }
     };
@@ -2737,7 +2765,7 @@ async fn handle_axum_request(
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("403 Forbidden: Cross-Origin request blocked"))
                 .unwrap();
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             return r;
         }
 
@@ -2748,7 +2776,7 @@ async fn handle_axum_request(
                     .status(StatusCode::PAYLOAD_TOO_LARGE)
                     .body(Body::from("413 Payload Too Large"))
                     .unwrap();
-                apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+                apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
                 return r;
             }
         };
@@ -2829,7 +2857,7 @@ async fn handle_axum_request(
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("403 Forbidden: Invalid or missing CSRF token"))
                 .unwrap();
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             return r;
         }
     }
@@ -2952,7 +2980,7 @@ async fn handle_axum_request(
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .body(Body::from("500 Internal Server Error"))
                 .unwrap();
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             return r;
         }
         Err(e) => {
@@ -2961,7 +2989,7 @@ async fn handle_axum_request(
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .body(Body::from("500 Internal Server Error"))
                 .unwrap();
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             return r;
         }
     };
@@ -3009,7 +3037,7 @@ async fn handle_axum_request(
                     "Content-Disposition",
                     &format!("attachment; filename=\"{}\"", safe_name),
                 );
-                apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+                apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
                 r
             }
             Ok(Err(code)) => {
@@ -3017,7 +3045,7 @@ async fn handle_axum_request(
                     .status(code)
                     .body(Body::from("413 File Too Large"))
                     .unwrap();
-                apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+                apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
                 r
             }
             _ => {
@@ -3025,7 +3053,7 @@ async fn handle_axum_request(
                     .status(StatusCode::NOT_FOUND)
                     .body(Body::from("404 File Not Found"))
                     .unwrap();
-                apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+                apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
                 r
             }
         }
@@ -3049,7 +3077,7 @@ async fn handle_axum_request(
             .body(Body::from(sse_buf))
             .unwrap();
         add_hdr_resp(&mut r, "Content-Type", "text/event-stream; charset=utf-8");
-        apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+        apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
         r
     } else if let Some((code, msg)) = status_override {
         let st = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
@@ -3059,12 +3087,12 @@ async fn handle_axum_request(
                 .body(Body::from(jv.to_string()))
                 .unwrap();
             add_hdr_resp(&mut r, "Content-Type", "application/json; charset=utf-8");
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             r
         } else {
             let mut r = Response::builder().status(st).body(Body::from(msg)).unwrap();
             add_hdr_resp(&mut r, "Content-Type", "text/plain; charset=utf-8");
-            apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+            apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
             r
         }
     } else if let Some(loc) = redirect {
@@ -3073,7 +3101,7 @@ async fn handle_axum_request(
             .body(Body::empty())
             .unwrap();
         add_hdr_resp(&mut r, "Location", &loc);
-        apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+        apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
         r
     } else if let Some((mime, raw_body)) = raw_resp {
         let safe_mime = if mime.trim().is_empty() {
@@ -3086,7 +3114,7 @@ async fn handle_axum_request(
             .body(Body::from(raw_body))
             .unwrap();
         add_hdr_resp(&mut r, "Content-Type", safe_mime);
-        apply_common_security_headers(&mut r, None, false, &csp_allow, &cors_origin);
+        apply_common_security_headers(&mut r, None, false, is_https, &csp_allow, &cors_origin);
         let lower_mime = safe_mime.to_ascii_lowercase();
         if lower_mime.contains("html") || lower_mime.contains("svg") || lower_mime.contains("xhtml") {
             add_hdr_resp(&mut r, "Content-Security-Policy", "default-src 'none'; sandbox");
@@ -3098,7 +3126,7 @@ async fn handle_axum_request(
             .body(Body::from(jv.to_string()))
             .unwrap();
         add_hdr_resp(&mut r, "Content-Type", "application/json; charset=utf-8");
-        apply_common_security_headers(&mut r, None, true, &csp_allow, &cors_origin);
+        apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
         r
     } else {
         let html = render_html_shell(
@@ -3118,7 +3146,7 @@ async fn handle_axum_request(
             .body(Body::from(html))
             .unwrap();
         add_hdr_resp(&mut r, "Content-Type", "text/html; charset=utf-8");
-        apply_common_security_headers(&mut r, Some(&nonce), true, &csp_allow, &cors_origin);
+        apply_common_security_headers(&mut r, Some(&nonce), true, is_https, &csp_allow, &cors_origin);
         r
     };
 
@@ -3575,6 +3603,11 @@ mod tests {
         // Explicit --trust-proxy trusts external proxy
         assert_eq!(client_ip(&hdrs, external_peer, true), "9.9.9.9");
         assert!(is_https_hdr(&hdrs, external_peer, true));
+
+        // Malformed X-Real-IP must not be accepted as a rate-limit key
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert("x-real-ip", "not-an-ip".parse().unwrap());
+        assert_eq!(client_ip(&bad_hdrs, loopback_peer, false), "127.0.0.1");
     }
 
     #[test]

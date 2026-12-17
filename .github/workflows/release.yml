@@ -40,7 +40,7 @@ jobs:
             ext: tar.gz
             musl: false
           - target: aarch64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
             ext: tar.gz
             musl: false
           - target: x86_64-pc-windows-msvc

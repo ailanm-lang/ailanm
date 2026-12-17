@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PG_POOL_MAX: usize = 16;
 
@@ -55,7 +55,7 @@ fn connect_pg(dsn: &str) -> Result<PgClient, String> {
 }
 
 struct PgPoolState {
-    idle: Vec<PgClient>,
+    idle: Vec<(PgClient, Instant)>,
     active: usize,
 }
 
@@ -76,7 +76,7 @@ impl<'a> Drop for PgConnGuard<'a> {
         if let Ok(mut st) = lock.lock() {
             if let Some(c) = self.client.take() {
                 if !c.is_closed() && st.idle.len() < PG_POOL_MAX {
-                    st.idle.push(c);
+                    st.idle.push((c, Instant::now()));
                 }
             }
             st.active = st.active.saturating_sub(1);
@@ -91,7 +91,7 @@ impl PgPool {
             dsn,
             inner: Arc::new((
                 Mutex::new(PgPoolState {
-                    idle: vec![initial],
+                    idle: vec![(initial, Instant::now())],
                     active: 0,
                 }),
                 Condvar::new(),
@@ -101,20 +101,31 @@ impl PgPool {
 
     fn checkout(&self) -> Result<PgConnGuard<'_>, String> {
         let (lock, cvar) = &*self.inner;
+        const PG_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+        const PG_IDLE_PING_SECS: u64 = 30;
+        let deadline = Instant::now() + PG_POOL_WAIT_TIMEOUT;
         let maybe_client = {
             let mut st = lock.lock().map_err(|_| "DB pool lock poisoned".to_string())?;
             loop {
-                if let Some(c) = st.idle.pop() {
+                if let Some(entry) = st.idle.pop() {
                     st.active += 1;
-                    break Some(c);
+                    break Some(entry);
                 }
                 if st.active < PG_POOL_MAX {
                     st.active += 1;
                     break None;
                 }
-                st = cvar
-                    .wait(st)
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err("Postgres connection pool timed out after 10s".to_string());
+                }
+                let (next_st, wait_res) = cvar
+                    .wait_timeout(st, rem)
                     .map_err(|_| "DB pool lock poisoned".to_string())?;
+                st = next_st;
+                if wait_res.timed_out() && st.idle.is_empty() && st.active >= PG_POOL_MAX {
+                    return Err("Postgres connection pool timed out after 10s".to_string());
+                }
             }
         };
 
@@ -124,8 +135,10 @@ impl PgPool {
         };
 
         let client = match maybe_client {
-            Some(mut c) if !c.is_closed() => {
-                if c.simple_query("").is_ok() {
+            Some((mut c, returned_at)) if !c.is_closed() => {
+                if returned_at.elapsed() < Duration::from_secs(PG_IDLE_PING_SECS)
+                    || c.simple_query("").is_ok()
+                {
                     c
                 } else {
                     connect_pg(&self.dsn)?

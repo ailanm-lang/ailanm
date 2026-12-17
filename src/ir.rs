@@ -1869,7 +1869,7 @@ Server Customization Flags (all secure-by-default):
   --max-body-mb <N>       (default 10 MB)            --session-ttl <S> (default 604800s = 7d)
   --csp-allow <urls>      (extra allowed CSP origins) --cors-origin <o> (CORS header if needed)
   --trust-proxy           (trust X-Real-IP/X-Forwarded-* from non-loopback proxies)
-  --allow-private-fetch   (allow ⌘71 outbound fetches to private/loopback/link-local IPs)
+  --allow-private-fetch   (allow ⌘71 HTTP fetches & ⌘72 SMTP relays to private/loopback IPs)
   --ephemeral-sessions    (RAM-only session key; default is DB-wrapped persistent sessions)
   --pid-file <path>       (zero-downtime handover PID file; default: <input>.pid)
   --no-pid-file           (disable automatic PID handover)
