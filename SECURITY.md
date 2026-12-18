@@ -6,7 +6,7 @@ If you discover a security vulnerability in **AILanm** (cryptographic sealing, `
 
 - **Email:** `contact@mubassirlabs.com`
 
-Please do **not** open a public GitHub issue for unpatched security vulnerabilities. Include reproduction steps or a minimal `◈IR1` proof-of-concept when possible.
+Please do **not** open a public GitHub issue for unpatched security vulnerabilities. Include reproduction steps or a minimal `.ail` / `◈IR1` proof-of-concept when possible.
 
 ## Security Model Highlights
 

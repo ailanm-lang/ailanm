@@ -50,7 +50,7 @@ Every modern web stack forces an uncomfortable trade-off:
 
 ## See It in Action
 
-Your AI agent writes compact, machine-exact `◈IR1` — and seals it into an **All-Or-Nothing (`BLAKE3` + `XChaCha20-Poly1305`) Unicode Braille artifact** using only your public key:
+Human teams or AI agents write auditable `.ail` (or compact `◈IR1`) — and seal it into an **All-Or-Nothing (`BLAKE3` + `XChaCha20-Poly1305`) Unicode Braille artifact** using only your public key:
 
 ```text
   Human/AI Source (.ail — Git PR auditable, compile-time zero-trust checked)
@@ -140,7 +140,8 @@ Open `http://127.0.0.1:8080` — your encrypted app is live with CSP nonces, HST
 ### Hand It to Your AI Coding Agent
 Give any AI agent (Claude, GPT, Gemini, Cursor, etc.) the built-in spec and let it build full-stack apps for you:
 ```bash
-ailanm spec
+ailanm spec        # ◈IR1 machine-exact opcode dictionary
+ailanm spec --ail  # Human-readable .ail language specification
 ```
 Pair it with [`AI_SKILL.md`](AI_SKILL.md) and [`docs/AI_REFERENCE.md`](docs/AI_REFERENCE.md), and your AI can write, `encode --batch`, `check`, `test`, and blind-seal production builds using only `ailanm_spk_...`.
 

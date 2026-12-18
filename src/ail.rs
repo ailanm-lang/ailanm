@@ -1,5 +1,5 @@
 use crate::ir::{self, AppProgram, CronJob, Expr, LogicalOp, Route, Stmt, UserFn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -2026,6 +2026,8 @@ fn fmt_stmts_ail(stmts: &[Stmt], indent: usize) -> String {
                 };
                 if *required {
                     lines.push(format!("{}{} {}, {}, required", pad, kw, esc_str(name), esc_str(label)));
+                } else if *password {
+                    lines.push(format!("{}{} {}, {}, false", pad, kw, esc_str(name), esc_str(label)));
                 } else {
                     lines.push(format!("{}{} {}, {}", pad, kw, esc_str(name), esc_str(label)));
                 }
@@ -2157,6 +2159,217 @@ fn fmt_stmts_ail(stmts: &[Stmt], indent: usize) -> String {
     }
 }
 
+fn collect_expr_unassigned_regs(e: &Expr, assigned: &HashSet<usize>, max_param: &mut Option<usize>) {
+    match e {
+        Expr::Reg(r) | Expr::RegField(r, _) => {
+            if !assigned.contains(r) {
+                *max_param = Some(max_param.map_or(*r, |m| m.max(*r)));
+            }
+        }
+        Expr::Map(entries) => {
+            for (_, v) in entries {
+                collect_expr_unassigned_regs(v, assigned, max_param);
+            }
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_expr_unassigned_regs(a, assigned, max_param);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmts_unassigned_regs(
+    stmts: &[Stmt],
+    assigned: &mut HashSet<usize>,
+    max_param: &mut Option<usize>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::SetLang { lang, dir } => {
+                collect_expr_unassigned_regs(lang, assigned, max_param);
+                collect_expr_unassigned_regs(dir, assigned, max_param);
+            }
+            Stmt::SetTitle(e)
+            | Stmt::Heading(_, e)
+            | Stmt::Text(e)
+            | Stmt::Message(e)
+            | Stmt::CustomCss(e)
+            | Stmt::CustomHtml(e)
+            | Stmt::CustomHead(e)
+            | Stmt::CustomJs(e)
+            | Stmt::HttpStatus(_, e)
+            | Stmt::ReturnVal(e)
+            | Stmt::RevokeUserSessions(e)
+            | Stmt::WsSend { msg: e, .. }
+            | Stmt::ReturnJson(e) => collect_expr_unassigned_regs(e, assigned, max_param),
+            Stmt::Link { label, .. } => collect_expr_unassigned_regs(label, assigned, max_param),
+            Stmt::Card { title, body } => {
+                collect_expr_unassigned_regs(title, assigned, max_param);
+                collect_stmts_unassigned_regs(body, assigned, max_param);
+            }
+            Stmt::FileDownload { path, filename } => {
+                collect_expr_unassigned_regs(path, assigned, max_param);
+                collect_expr_unassigned_regs(filename, assigned, max_param);
+            }
+            Stmt::SetHeader(k, v) | Stmt::AuditLog(k, v) | Stmt::SseEvent(k, v) => {
+                collect_expr_unassigned_regs(k, assigned, max_param);
+                collect_expr_unassigned_regs(v, assigned, max_param);
+            }
+            Stmt::Assign(r, e) => {
+                collect_expr_unassigned_regs(e, assigned, max_param);
+                assigned.insert(*r);
+            }
+            Stmt::ArrayPush(r, e) => {
+                if !assigned.contains(r) {
+                    *max_param = Some(max_param.map_or(*r, |m| m.max(*r)));
+                }
+                collect_expr_unassigned_regs(e, assigned, max_param);
+            }
+            Stmt::IfElse { cond, then_branch, else_branch } => {
+                collect_expr_unassigned_regs(cond, assigned, max_param);
+                let mut then_assigned = assigned.clone();
+                collect_stmts_unassigned_regs(then_branch, &mut then_assigned, max_param);
+                let mut else_assigned = assigned.clone();
+                collect_stmts_unassigned_regs(else_branch, &mut else_assigned, max_param);
+            }
+            Stmt::ForEach { list_reg, item_reg, body } => {
+                if !assigned.contains(list_reg) {
+                    *max_param = Some(max_param.map_or(*list_reg, |m| m.max(*list_reg)));
+                }
+                let mut loop_assigned = assigned.clone();
+                loop_assigned.insert(*item_reg);
+                collect_stmts_unassigned_regs(body, &mut loop_assigned, max_param);
+            }
+            Stmt::WhileLoop { cond, body } => {
+                collect_expr_unassigned_regs(cond, assigned, max_param);
+                let mut loop_assigned = assigned.clone();
+                collect_stmts_unassigned_regs(body, &mut loop_assigned, max_param);
+            }
+            Stmt::CallFn { reg, args, .. } => {
+                for a in args {
+                    collect_expr_unassigned_regs(a, assigned, max_param);
+                }
+                if let Some(r) = reg {
+                    assigned.insert(*r);
+                }
+            }
+            Stmt::SetSession(uid, role) => {
+                collect_expr_unassigned_regs(uid, assigned, max_param);
+                if let Some(r) = role {
+                    collect_expr_unassigned_regs(r, assigned, max_param);
+                }
+            }
+            Stmt::DbInsert { fields, .. } => {
+                for (_, v) in fields {
+                    collect_expr_unassigned_regs(v, assigned, max_param);
+                }
+            }
+            Stmt::DbSelect { reg, filter, .. } | Stmt::DbCount { reg, filter, .. } => {
+                collect_expr_unassigned_regs(filter, assigned, max_param);
+                assigned.insert(*reg);
+            }
+            Stmt::DbUpdate { filter, updates, .. } => {
+                collect_expr_unassigned_regs(filter, assigned, max_param);
+                collect_expr_unassigned_regs(updates, assigned, max_param);
+            }
+            Stmt::DbDelete { filter, .. } => {
+                collect_expr_unassigned_regs(filter, assigned, max_param);
+            }
+            Stmt::ExtBridge { reg, payload, .. } => {
+                collect_expr_unassigned_regs(payload, assigned, max_param);
+                assigned.insert(*reg);
+            }
+            Stmt::HttpFetch { reg, url, headers, body, .. } => {
+                collect_expr_unassigned_regs(url, assigned, max_param);
+                collect_expr_unassigned_regs(headers, assigned, max_param);
+                collect_expr_unassigned_regs(body, assigned, max_param);
+                assigned.insert(*reg);
+            }
+            Stmt::SmtpSend { reg, cfg, to, subject, body } => {
+                collect_expr_unassigned_regs(cfg, assigned, max_param);
+                collect_expr_unassigned_regs(to, assigned, max_param);
+                collect_expr_unassigned_regs(subject, assigned, max_param);
+                collect_expr_unassigned_regs(body, assigned, max_param);
+                assigned.insert(*reg);
+            }
+            Stmt::ReturnRaw { mime, body } => {
+                collect_expr_unassigned_regs(mime, assigned, max_param);
+                collect_expr_unassigned_regs(body, assigned, max_param);
+            }
+            Stmt::SetLayout(_)
+            | Stmt::Form { .. }
+            | Stmt::Input { .. }
+            | Stmt::Button { .. }
+            | Stmt::Redirect(_)
+            | Stmt::ClearSession => {}
+        }
+    }
+}
+
+fn infer_fn_param_list(body: &[Stmt]) -> String {
+    let mut assigned = HashSet::new();
+    let mut max_param: Option<usize> = None;
+    collect_stmts_unassigned_regs(body, &mut assigned, &mut max_param);
+    match max_param {
+        Some(n) => (0..=n)
+            .map(|i| format!("v{}", i))
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => String::new(),
+    }
+}
+
+fn is_nonempty_session_user_cond(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Call { op: 0x7D, args }
+            if args.len() == 2
+                && matches!(&args[0], Expr::SessionUser)
+                && matches!(&args[1], Expr::HexStr(s) if s.is_empty())
+    )
+}
+
+fn extract_canonical_zone(body: &[Stmt]) -> (String, &[Stmt]) {
+    let [Stmt::IfElse {
+        cond,
+        then_branch,
+        else_branch,
+    }] = body
+    else {
+        return ("public".into(), body);
+    };
+    match else_branch.as_slice() {
+        [Stmt::HttpStatus(401, _)] if is_nonempty_session_user_cond(cond) => {
+            ("member".into(), then_branch.as_slice())
+        }
+        [Stmt::HttpStatus(403, _)] => {
+            let Expr::Call { op: 0x6A, args } = cond else {
+                return ("public".into(), body);
+            };
+            let [lhs, rhs] = args.as_slice() else {
+                return ("public".into(), body);
+            };
+            if !is_nonempty_session_user_cond(lhs) {
+                return ("public".into(), body);
+            }
+            let Expr::Call { op: 0x61, args: rargs } = rhs else {
+                return ("public".into(), body);
+            };
+            let [Expr::SessionRole, Expr::HexStr(role_name)] = rargs.as_slice() else {
+                return ("public".into(), body);
+            };
+            if role_name == "admin" {
+                ("admin".into(), then_branch.as_slice())
+            } else {
+                (format!("role({})", esc_str(role_name)), then_branch.as_slice())
+            }
+        }
+        _ => ("public".into(), body),
+    }
+}
+
 /// Decompile an `AppProgram` back into clean, human-readable `.ail` source.
 pub fn program_to_ail(app: &AppProgram) -> String {
     let mut out = String::new();
@@ -2170,7 +2383,13 @@ pub fn program_to_ail(app: &AppProgram) -> String {
     out.push_str("}\n");
 
     for f in &app.fns {
-        out.push_str(&format!("\nfn {}() {{\n{}}}\n", f.name, fmt_stmts_ail(&f.body, 1)));
+        let params = infer_fn_param_list(&f.body);
+        out.push_str(&format!(
+            "\nfn {}({}) {{\n{}}}\n",
+            f.name,
+            params,
+            fmt_stmts_ail(&f.body, 1)
+        ));
     }
     for c in &app.crons {
         out.push_str(&format!("\ncron {} {{\n{}}}\n", c.interval_secs, fmt_stmts_ail(&c.body, 1)));
@@ -2181,11 +2400,13 @@ pub fn program_to_ail(app: &AppProgram) -> String {
             None if r.is_post => "POST",
             None => "GET",
         };
+        let (zone_label, inner_body) = extract_canonical_zone(&r.body);
         out.push_str(&format!(
-            "\nzone public -> {} {} {{\n{}}}\n",
+            "\nzone {} -> {} {} {{\n{}}}\n",
+            zone_label,
             meth,
             esc_str(&r.path),
-            fmt_stmts_ail(&r.body, 1)
+            fmt_stmts_ail(inner_body, 1)
         ));
     }
     out
@@ -2194,6 +2415,7 @@ pub fn program_to_ail(app: &AppProgram) -> String {
 pub fn print_ail_spec() -> &'static str {
     r#"=== AILanm (.ail) Human-Readable Zero-Trust Language Specification ===
 Pipeline:  app.ail (Human + AI auditable) -> ailanm compile -> ◈IR1 -> ailanm seal -> app.aiw (◈AIW2)
+Decompile: ailanm compile -i app.ir1 --ail -o app.ail  |  ailanm unseal -i app.aiw --ail
 All CLI commands (`check`, `test`, `seal`, `compile`) auto-detect `.ail` and `◈IR1`.
 
 1. Top-Level Declarations:
@@ -2225,13 +2447,15 @@ All CLI commands (`check`, `test`, `seal`, `compile`) auto-detect `.ail` and `�
   commit <table>.put({ k: v, ... })               Schema-enforced DB insert (auto vault + blind)
   let rows = db.select("tbl", { ... })            Query DB (supports _search, _limit, _offset, _asc)
   let n = db.count("tbl", { ... })                Count matching rows
-  db.update "tbl", <filter>, <updates>  |  db.delete "tbl", <filter>
+  db.insert "tbl", { ... }  |  db.update "tbl", <filter>, <updates>  |  db.delete "tbl", <filter>
+  call <fn>(...)  |  let r = call <fn>(...)  |  return <expr>  |  push <arr>, <val>
   session.issue <uid>[, <role>]  |  session.clear  |  session.revoke_all <uid>
   audit <action>, <detail>
   let r = bridge.call("name", <payload>)          One-shot or pooled NDJSON bridge (⌘70)
   let r = http.fetch("GET", <url>, <hdrs>, <body>)
   let r = smtp.send(<cfg>, <to>, <subj>, <body>)
-  emit <expr>  |  deny <code> <msg>  |  raw <mime>, <body>  |  redirect "/path"
+  emit <expr>  |  deny <code> <msg>  |  raw <mime>, <body>  |  redirect "/path"  |  download <path>, <name>
+  sse <event>, <data>  |  ws.send <msg>  |  ws.broadcast <msg>  |  header <k>, <v>
   layout bare|dark|light  |  lang <l>, <dir>  |  title/h1/h2/h3/text/msg/link/card/form/css/html/head/js
 
 4. Built-In Expressions:
@@ -2239,7 +2463,7 @@ All CLI commands (`check`, `test`, `seal`, `compile`) auto-detect `.ail` and `�
   vault(x)  |  blind(x)  |  clean(x, max)  |  email(x)  |  pw_policy(pw, min, up, lo, dig, spc)
   hash.argon2id(pw)  |  hash.verify(pw, h)  |  otp.create(t)  |  otp.verify(t, c)
   reset.create(e)  |  reset.consume(tok)  |  hmac.verify(sec, body, sig)
-  now()  |  concat(a, b, ...)  |  len(x)  |  split(s, sep)  |  replace(s, a, b)  |  contains(h, n)  |  json_parse(s)
+  now()  |  truthy(x)  |  concat(a, b, ...)  |  len(x)  |  split(s, sep)  |  replace(s, a, b)  |  contains(h, n)  |  json_parse(s)
 "#
 }
 
@@ -2334,5 +2558,38 @@ mod tests {
         "#;
         let err = parse_ail(src).unwrap_err();
         assert!(err.contains("E305"), "expected E305, got: {}", err);
+    }
+
+    #[test]
+    fn test_ail_decompile_fn_params_zones_and_password_roundtrip() {
+        let src = r#"
+app "RoundTrip"
+security { xss_escape: true, csrf: true }
+
+fn greet(who, role) {
+  return concat(who, ":", role)
+}
+
+zone member -> GET "/me" {
+  let msg = call greet(session.user, session.role)
+  emit { ok: true, msg: msg }
+}
+
+zone admin -> GET "/admin" {
+  form POST "/admin/pw" {
+    password "opt_pw", "Optional Password", false
+    button "Save", 1
+  }
+}
+"#;
+        let prog1 = parse_ail(src).expect("initial .ail parse");
+        let decompiled = program_to_ail(&prog1);
+        assert!(decompiled.contains("fn greet(v0, v1)"), "missing inferred fn params: {}", decompiled);
+        assert!(decompiled.contains("zone member -> GET \"/me\""), "missing member zone: {}", decompiled);
+        assert!(decompiled.contains("zone admin -> GET \"/admin\""), "missing admin zone: {}", decompiled);
+        assert!(decompiled.contains("password \"opt_pw\", \"Optional Password\", false"), "missing false flag: {}", decompiled);
+
+        let prog2 = parse_ail(&decompiled).expect("re-parse decompiled .ail");
+        assert_eq!(prog1, prog2);
     }
 }
