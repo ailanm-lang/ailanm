@@ -95,6 +95,9 @@ enum Commands {
         /// Blind-seal into ◈AIW2 using only the Seal Public Key (`ailanm_spk_...`) — no secret needed
         #[arg(long)]
         seal_pk: Option<String>,
+        /// Omit relative .ail module paths from encrypted .aiw metadata
+        #[arg(long, default_value_t = false)]
+        strip_paths: bool,
     },
     /// Unseal a .aiw file with the 256-bit Master Token
     Unseal {
@@ -116,6 +119,9 @@ enum Commands {
         /// Output clean reconstructed human-readable .ail source instead of internal ShuffledBuild JSON
         #[arg(long, default_value_t = false, conflicts_with = "ir1")]
         ail: bool,
+        /// Restore multi-file .ail project folder tree into this directory (requires --ail)
+        #[arg(long, requires = "ail")]
+        out_dir: Option<PathBuf>,
     },
     /// Rotate the Master Token (◈AIW1) or Seal Keypair (◈AIW2) and optionally re-wrap DB session key
     Rekey {
@@ -263,7 +269,47 @@ enum Commands {
         /// Log file path when using --daemon (default: <input>.log)
         #[arg(long)]
         log_file: Option<PathBuf>,
+        /// Encrypt all DB row payloads at rest with XChaCha20-Poly1305 (◈ENC1:, requires persistent token key)
+        #[arg(long, default_value_t = false)]
+        encrypt_db: bool,
+        /// Allow reading legacy unsigned DB rows (disables fail-closed row_mac check; run `ailanm sign-db` instead)
+        #[arg(long, default_value_t = false)]
+        allow_unsigned_db: bool,
     },
+    /// Sign existing DB rows with keyed BLAKE3 row_mac (and optionally encrypt rows with XChaCha20-Poly1305)
+    SignDb {
+        /// SQLite WAL database file path
+        #[arg(long, default_value = "ailanm_data.db")]
+        db: PathBuf,
+        /// Optional PostgreSQL DSN (overrides --db)
+        #[arg(long)]
+        pg: Option<String>,
+        /// Also encrypt all row JSON payloads in-place with XChaCha20-Poly1305 (◈ENC1:)
+        #[arg(long, default_value_t = false)]
+        encrypt_db: bool,
+        /// Read Master Token / Seal SK from stdin
+        #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+        token_stdin: bool,
+        /// Read Master Token / Seal SK from a file
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+        token_file: Option<PathBuf>,
+        /// Read Master Token / Seal SK from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
+        token_env: Option<String>,
+    },
+}
+
+fn base_dir_for_input(input: &Option<PathBuf>) -> Option<PathBuf> {
+    let p = input.as_deref()?;
+    if p.to_str() == Some("-") {
+        return None;
+    }
+    let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+    if parent.as_os_str().is_empty() {
+        Some(PathBuf::from("."))
+    } else {
+        Some(parent.to_path_buf())
+    }
 }
 
 fn read_stdin_line_zeroized() -> Result<Zeroizing<String>, String> {
@@ -579,6 +625,7 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::Compile { input, output, ail: out_ail } => {
+            let base_dir = base_dir_for_input(&input);
             let mut raw = String::new();
             match input {
                 Some(p) if p.to_str() != Some("-") => {
@@ -592,11 +639,11 @@ fn run() -> Result<(), String> {
                 }
             }
             let (out_txt, fmt_key) = if out_ail {
-                let prog = ail::parse_source(&raw)
+                let prog = ail::parse_source_with_base(&raw, base_dir.as_deref())
                     .map_err(|e| format!("[COMPILE ERROR] {}", e))?;
                 (ail::program_to_ail(&prog), "ail")
             } else {
-                let ir_txt = ail::compile_to_ir1(&raw)
+                let ir_txt = ail::compile_to_ir1_with_base(&raw, base_dir.as_deref())
                     .map_err(|e| format!("[COMPILE ERROR] {}", e))?;
                 (ir_txt, "ir1")
             };
@@ -667,6 +714,7 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::Check { input } => {
+            let base_dir = base_dir_for_input(&input);
             let mut raw = String::new();
             match input {
                 Some(p) if p.to_str() != Some("-") => {
@@ -679,7 +727,8 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
                 }
             }
-            let app = ail::parse_source(&raw).map_err(|e| format!("[{}]", e))?;
+            let app = ail::parse_source_with_base(&raw, base_dir.as_deref())
+                .map_err(|e| format!("[{}]", e))?;
             if json_out {
                 println!(
                     "{}",
@@ -702,6 +751,7 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::Test { input } => {
+            let base_dir = base_dir_for_input(&input);
             let mut raw = String::new();
             match input {
                 Some(p) if p.to_str() != Some("-") => {
@@ -714,7 +764,8 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
                 }
             }
-            let app = ail::parse_source(&raw).map_err(|e| format!("[PARSE ERROR] {}", e))?;
+            let app = ail::parse_source_with_base(&raw, base_dir.as_deref())
+                .map_err(|e| format!("[PARSE ERROR] {}", e))?;
             if !app.xss_escape || !app.csrf {
                 eprintln!("[WARN] Security flags relaxed: xss={}, csrf={}", app.xss_escape, app.csrf);
             }
@@ -739,7 +790,9 @@ fn run() -> Result<(), String> {
             token_file,
             token_env,
             seal_pk,
+            strip_paths,
         } => {
+            let base_dir = base_dir_for_input(&input);
             if let Some(spk) = seal_pk {
                 let mut src = Vec::new();
                 match input {
@@ -752,7 +805,11 @@ fn run() -> Result<(), String> {
                 }
                 let src_str = std::str::from_utf8(&src)
                     .map_err(|e| format!("[COMPILE ERROR] Input is not valid UTF-8: {}", e))?;
-                let app = ail::parse_source(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+                let mut app = ail::parse_source_with_base(src_str, base_dir.as_deref())
+                    .map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+                if strip_paths {
+                    app.strip_source_modules();
+                }
                 let compiled = Zeroizing::new(
                     ir::compile_shuffled(app).map_err(|e| format!("[COMPILE ERROR] {}", e))?,
                 );
@@ -804,7 +861,11 @@ fn run() -> Result<(), String> {
 
             let src_str = std::str::from_utf8(&src)
                 .map_err(|e| format!("[COMPILE ERROR] Input is not valid UTF-8: {}", e))?;
-            let app = ail::parse_source(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+            let mut app = ail::parse_source_with_base(src_str, base_dir.as_deref())
+                .map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+            if strip_paths {
+                app.strip_source_modules();
+            }
             let compiled = Zeroizing::new(
                 ir::compile_shuffled(app).map_err(|e| format!("[COMPILE ERROR] {}", e))?,
             );
@@ -827,6 +888,7 @@ fn run() -> Result<(), String> {
             token_env,
             ir1,
             ail: out_ail,
+            out_dir,
         } => {
             let token = read_secret_from_flags(
                 token_stdin,
@@ -845,11 +907,34 @@ fn run() -> Result<(), String> {
                 let app = ir::unshuffle_build(build)
                     .map_err(|e| format!("[ERROR] Corrupt opcode_map inside .aiw: {}", e))?;
                 if out_ail {
-                    let ail_txt = ail::program_to_ail(&app);
-                    if json_out {
-                        println!("{}", serde_json::json!({"ok": true, "ail": ail_txt}));
+                    if let Some(dir) = out_dir {
+                        let files = ail::program_to_ail_files(&app);
+                        let written = ail::write_ail_files_safe(&dir, &files)
+                            .map_err(|e| format!("[ERROR] {}", e))?;
+                        let rels: Vec<String> = files.keys().cloned().collect();
+                        if json_out {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "out_dir": dir.display().to_string(),
+                                    "count": written.len(),
+                                    "files": rels,
+                                })
+                            );
+                        } else {
+                            println!("[OK] Restored {} .ail file(s) into {}:", written.len(), dir.display());
+                            for r in &rels {
+                                println!("  - {}", r);
+                            }
+                        }
                     } else {
-                        println!("{}", ail_txt);
+                        let ail_txt = ail::program_to_ail(&app);
+                        if json_out {
+                            println!("{}", serde_json::json!({"ok": true, "ail": ail_txt}));
+                        } else {
+                            println!("{}", ail_txt);
+                        }
                     }
                 } else {
                     let ir_txt = ir::program_to_ir1(&app)
@@ -1111,12 +1196,20 @@ fn run() -> Result<(), String> {
             reuse_port: _reuse_port,
             daemon,
             log_file,
+            encrypt_db,
+            allow_unsigned_db,
         } => {
             if session_ttl <= 0 {
                 return Err("[ERROR] --session-ttl must be > 0".into());
             }
             if max_body_mb == 0 {
                 return Err("[ERROR] --max-body-mb must be > 0".into());
+            }
+            if encrypt_db && ephemeral_sessions {
+                return Err(
+                    "[ERROR] --encrypt-db cannot be combined with --ephemeral-sessions (encrypted DB rows would become permanently unreadable after restart)"
+                        .into(),
+                );
             }
             if daemon {
                 return spawn_daemon_serve(
@@ -1172,6 +1265,34 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("[ERROR] Failed to initialize persistent session key: {}", e))?
             };
             drop(wrap_key);
+
+            let ws_bus_key = auth_engine.derive_ws_bus_key();
+            let database = if ephemeral_sessions {
+                database
+            } else {
+                let crypto_cfg = db::DbCryptoConfig {
+                    mac_key: auth_engine.derive_db_mac_key(),
+                    enc_key: auth_engine.derive_db_enc_key(),
+                    audit_key: auth_engine.derive_audit_chain_key(),
+                    encrypt_rows: encrypt_db,
+                    allow_unsigned: allow_unsigned_db,
+                };
+                if encrypt_db {
+                    println!(
+                        "[OK] DB Zero-Trust Mode: Full XChaCha20-Poly1305 row encryption + keyed BLAKE3 row_mac active."
+                    );
+                } else if allow_unsigned_db {
+                    eprintln!(
+                        "[WARN] --allow-unsigned-db enabled: legacy unsigned DB rows accepted (run `ailanm sign-db` to migrate)."
+                    );
+                } else {
+                    println!(
+                        "[OK] DB Integrity Guard: Keyed BLAKE3 row_mac active (fail-closed against out-of-band DB tampering)."
+                    );
+                }
+                database.with_crypto(crypto_cfg)
+            };
+
             let bridge_reg = match bridges {
                 Some(bp) => bridge::BridgeRegistry::from_json_file(&bp)
                     .map_err(|e| format!("[ERROR] Failed to load bridges config: {}", e))?,
@@ -1194,6 +1315,8 @@ fn run() -> Result<(), String> {
                 assets_dir: assets,
                 uploads_dir: uploads,
                 ws_hubs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                node_id: runtime::generate_node_id(),
+                ws_bus_key,
                 config: runtime::RuntimeConfig {
                     rate_get,
                     rate_post,
@@ -1209,6 +1332,68 @@ fn run() -> Result<(), String> {
                 },
             };
             runtime::serve(state, &addr).map_err(|e| format!("[SERVER ERROR] {}", e))?;
+        }
+        Commands::SignDb {
+            db,
+            pg,
+            encrypt_db,
+            token_stdin,
+            token_file,
+            token_env,
+        } => {
+            let wrap_key = {
+                let token = read_secret_from_flags(
+                    token_stdin,
+                    &token_file,
+                    &token_env,
+                    "Enter 256-bit Master Token (or Seal SK): ",
+                )?;
+                crypto::derive_session_wrap_key(&token)
+                    .map_err(|e| format!("[ERROR] Invalid Master Token / Seal SK: {}", e))?
+            };
+            let database = match pg {
+                Some(ref dsn) => db::Database::open_postgres(dsn)
+                    .map_err(|e| format!("[ERROR] Failed to connect PostgreSQL: {}", e))?,
+                None => db::Database::open(&db)
+                    .map_err(|e| format!("[ERROR] Failed to open SQLite DB: {}", e))?,
+            };
+            let auth_engine = auth::AuthEngine::new_persistent(&wrap_key, database.clone())
+                .map_err(|e| format!("[ERROR] Failed to unwrap DB session key: {}", e))?;
+            drop(wrap_key);
+
+            let crypto_cfg = db::DbCryptoConfig {
+                mac_key: auth_engine.derive_db_mac_key(),
+                enc_key: auth_engine.derive_db_enc_key(),
+                audit_key: auth_engine.derive_audit_chain_key(),
+                encrypt_rows: encrypt_db,
+                allow_unsigned: true,
+            };
+            let database = database.with_crypto(crypto_cfg);
+            let (rows_signed, rows_encrypted, audit_chained) = database
+                .sign_db(encrypt_db)
+                .map_err(|e| format!("[ERROR] DB signing failed: {}", e))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "rows_signed": rows_signed,
+                        "rows_encrypted": rows_encrypted,
+                        "audit_chained": audit_chained,
+                        "encrypted": encrypt_db,
+                    })
+                );
+            } else if encrypt_db {
+                println!(
+                    "[OK] Signed {} record(s), encrypted {} record(s) (XChaCha20-Poly1305 + BLAKE3 row_mac), and chained {} audit row(s).",
+                    rows_signed, rows_encrypted, audit_chained
+                );
+            } else {
+                println!(
+                    "[OK] Signed {} record(s) (keyed BLAKE3 row_mac) and chained {} audit row(s).",
+                    rows_signed, audit_chained
+                );
+            }
         }
     }
     Ok(())

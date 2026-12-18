@@ -2,6 +2,23 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.3.0] — 2026-12-18
+
+### Zero-Trust Database Security, Multi-File `.ail` Modules, Atomic `tx` & Multi-Node WebSockets
+- **Full DB Row Integrity (`row_mac`) & Optional Full-Row Encryption (`--encrypt-db`) (`src/auth.rs`, `src/db.rs`, `src/main.rs`):**
+  - Derived 4 domain-separated 256-bit keys via keyed `BLAKE3` (`AILanm::DbRowMac::v1`, `AILanm::DbRowEnc::v1`, `AILanm::AuditChain::v1`, `AILanm::WsBus::v1`) from the persistent wrapped `session_key_v1`.
+  - Enabled fail-closed keyed `BLAKE3` `row_mac` verification on `_ailanm_records` by default during `ailanm serve`: any out-of-band SQLite/PostgreSQL modification (e.g., changing `role`, `price`, `plan`, or forging rows without the Master Token / Seal SK) is rejected immediately on read.
+  - Added `--encrypt-db` to encrypt every DB row payload at rest with `XChaCha20-Poly1305` (`◈ENC1:` with `table || id` AAD) so raw DB dumps expose zero readable data without the token, plus tamper-evident keyed `chain_mac` hash chaining on `_ailanm_audit`.
+  - Added `ailanm sign-db [--db | --pg] [--encrypt-db]` to migrate existing v0.2.0 databases (and `--allow-unsigned-db` for staged rollouts).
+- **Multi-File `.ail` Modules & Encrypted Path Recovery (`src/ir.rs`, `src/ail.rs`, `src/main.rs`):**
+  - Added top-level `import "relative/file.ail"` with strict compile-time `[E004]` blocking of path traversal (`..`, leading `/`, backslashes, drive prefixes), symlink escapes outside the project root, circular imports, depth > 16, and > 64 files.
+  - Preserved relative `source_module` paths inside the encrypted `ShuffledBuild` (opt out with `ailanm seal --strip-paths`) and added `ailanm unseal -i app.aiw --ail --out-dir <DIR>` to safely reconstruct the exact multi-file `.ail` folder tree.
+- **Structured Atomic Database Transactions (`tx { ... }` / `⌘58`) (`src/ir.rs`, `src/ail.rs`, `src/db.rs`, `src/runtime.rs`):**
+  - Added structured `tx { ... }` blocks (`⌘58{...}` in `◈IR1`) wrapping parameterized DB operations inside SQLite `BEGIN IMMEDIATE` (with nested `SAVEPOINT` support) or PostgreSQL `BEGIN ... COMMIT`, with automatic RAII `ROLLBACK` on any runtime error or `HttpStatus >= 400` (`deny`). Zero raw SQL surface.
+- **Encrypted Multi-Node WebSocket Pub/Sub (`src/db.rs`, `src/runtime.rs`):**
+  - Added zero-Redis multi-node WebSocket broadcasting over PostgreSQL `LISTEN/NOTIFY` (`ailanm_ws_v1`) with `XChaCha20-Poly1305` (`◈WS1:`) encrypted payloads, origin `node_id` deduplication, and zero overhead on SQLite.
+- **Zero New Dependencies & Zero `unsafe`:** Implemented entirely using existing crates in `Cargo.toml`.
+
 ## [v0.2.0] — 2026-12-18
 
 ### Human-Readable `.ail` Frontend & Compile-Time Zero-Trust Enforcement

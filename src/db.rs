@@ -1,9 +1,19 @@
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    XChaCha20Poly1305, XNonce,
+};
+use postgres::fallible_iterator::FallibleIterator;
 use postgres::{Client as PgClient, NoTls};
+use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 const PG_POOL_DEFAULT_MAX: usize = 32;
 const SQLITE_READ_POOL_DEFAULT_MAX: usize = 8;
@@ -170,6 +180,24 @@ impl PgPool {
         Ok(guard)
     }
 
+    fn checkout_raw(&self) -> Result<PgClient, String> {
+        let mut guard = self.checkout()?;
+        guard
+            .client
+            .take()
+            .ok_or_else(|| "Missing pooled Postgres connection".to_string())
+    }
+
+    fn return_client(&self, client: PgClient) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            if !client.is_closed() && st.idle.len() < self.max_conns {
+                st.idle.push((client, Instant::now()));
+            }
+            cvar.notify_one();
+        }
+    }
+
     fn with_pg<F, R>(&self, f: F) -> Result<R, String>
     where
         F: FnOnce(&mut PgClient) -> Result<R, String>,
@@ -289,21 +317,291 @@ impl SqliteReadPool {
     }
 }
 
+
+const DB_ENC_PREFIX: &str = "◈ENC1:";
+
+#[derive(Clone)]
+pub struct DbCryptoConfig {
+    pub mac_key: Zeroizing<[u8; 32]>,
+    pub enc_key: Zeroizing<[u8; 32]>,
+    pub audit_key: Zeroizing<[u8; 32]>,
+    pub encrypt_rows: bool,
+    pub allow_unsigned: bool,
+}
+
+fn canonicalize_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.clone(), canonicalize_value(val));
+            }
+            let mut out = Map::new();
+            for (k, val) in sorted {
+                out.insert(k, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_value).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn canonical_json_string(v: &Value) -> Result<String, String> {
+    serde_json::to_string(&canonicalize_value(v))
+        .map_err(|e| format!("Canonical JSON serialize error: {}", e))
+}
+
+fn compute_row_mac(mac_key: &[u8; 32], table: &str, id: i64, canonical_json: &str) -> String {
+    let mut msg = Vec::with_capacity(32 + table.len() + canonical_json.len());
+    msg.extend_from_slice(b"ailanm_rec_v1\0");
+    msg.extend_from_slice(table.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(id.to_string().as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(canonical_json.as_bytes());
+    blake3::keyed_hash(mac_key, &msg).to_hex().to_string()
+}
+
+fn verify_row_mac(
+    mac_key: &[u8; 32],
+    table: &str,
+    id: i64,
+    canonical_json: &str,
+    stored_mac: &str,
+) -> bool {
+    if stored_mac.is_empty() {
+        return false;
+    }
+    let expected = compute_row_mac(mac_key, table, id, canonical_json);
+    expected.len() == stored_mac.len()
+        && bool::from(expected.as_bytes().ct_eq(stored_mac.as_bytes()))
+}
+
+fn encrypt_row_envelope(
+    enc_key: &[u8; 32],
+    table: &str,
+    id: i64,
+    plaintext_canonical: &str,
+) -> Result<Value, String> {
+    let cipher = XChaCha20Poly1305::new(enc_key.into());
+    let mut nonce_bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = format!("ailanm_enc1\0{}\0{}", table, id);
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext_canonical.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "DB row encryption failed".to_string())?;
+    let mut raw = Vec::with_capacity(24 + ct.len());
+    raw.extend_from_slice(&nonce_bytes);
+    raw.extend_from_slice(&ct);
+    let mut env = Map::new();
+    env.insert(
+        "_enc".to_string(),
+        Value::String(format!("{}{}", DB_ENC_PREFIX, hex::encode(raw))),
+    );
+    Ok(Value::Object(env))
+}
+
+fn decrypt_row_envelope(
+    enc_key: &[u8; 32],
+    table: &str,
+    id: i64,
+    stored_val: &Value,
+) -> Result<Option<Value>, String> {
+    let Some(enc_str) = stored_val
+        .as_object()
+        .and_then(|m| m.get("_enc"))
+        .and_then(|v| v.as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(hex_body) = enc_str.strip_prefix(DB_ENC_PREFIX) else {
+        return Ok(None);
+    };
+    let raw = hex::decode(hex_body).map_err(|_| "Corrupt ◈ENC1 hex payload".to_string())?;
+    if raw.len() <= 24 {
+        return Err("Truncated ◈ENC1 payload".to_string());
+    }
+    let (nonce_bytes, ct) = raw.split_at(24);
+    let cipher = XChaCha20Poly1305::new(enc_key.into());
+    let aad = format!("ailanm_enc1\0{}\0{}", table, id);
+    let pt = cipher
+        .decrypt(
+            XNonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ct,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "◈ENC1 decryption/auth failed (tampered or wrong key)".to_string())?;
+    let val: Value = serde_json::from_slice(&pt)
+        .map_err(|_| "Decrypted ◈ENC1 payload is not valid JSON".to_string())?;
+    Ok(Some(val))
+}
+
+fn compute_audit_chain_mac(
+    audit_key: &[u8; 32],
+    prev_mac: &str,
+    ts: i64,
+    actor: &str,
+    action: &str,
+    detail: &str,
+) -> String {
+    let msg = format!("{}\0{}\0{}\0{}\0{}", prev_mac, ts, actor, action, detail);
+    blake3::keyed_hash(audit_key, msg.as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn decode_verified_row(
+    crypto: Option<&DbCryptoConfig>,
+    table: &str,
+    id: i64,
+    stored_val: Value,
+    stored_mac: &str,
+) -> Option<Map<String, Value>> {
+    if let Some(cfg) = crypto {
+        let canon = canonical_json_string(&stored_val).ok()?;
+        if stored_mac.is_empty() {
+            if !cfg.allow_unsigned {
+                eprintln!(
+                    "[SECURITY] Rejected unsigned DB row tbl={} id={} (run `ailanm sign-db` to sign legacy rows)",
+                    table, id
+                );
+                return None;
+            }
+        } else if !verify_row_mac(&cfg.mac_key, table, id, &canon, stored_mac) {
+            eprintln!(
+                "[SECURITY] TAMPER DETECTED: DB row MAC mismatch on tbl={} id={}; row rejected",
+                table, id
+            );
+            return None;
+        }
+        match decrypt_row_envelope(&cfg.enc_key, table, id, &stored_val) {
+            Ok(Some(Value::Object(obj))) => return Some(obj),
+            Ok(Some(_)) => return None,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "[SECURITY] TAMPER DETECTED: {} on tbl={} id={}; row rejected",
+                    e, table, id
+                );
+                return None;
+            }
+        }
+    }
+    match stored_val {
+        Value::Object(obj) => Some(obj),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct SqliteWriteGate {
+    inner: Arc<(Mutex<Option<ThreadId>>, Condvar)>,
+}
+
+impl SqliteWriteGate {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(None), Condvar::new())),
+        }
+    }
+
+    fn is_owner(&self) -> bool {
+        let me = std::thread::current().id();
+        self.inner
+            .0
+            .lock()
+            .map(|g| *g == Some(me))
+            .unwrap_or(false)
+    }
+
+    fn acquire_tx(&self) -> Result<(), String> {
+        let me = std::thread::current().id();
+        let mut g = self
+            .inner
+            .0
+            .lock()
+            .map_err(|_| "SQLite tx gate poisoned".to_string())?;
+        while let Some(owner) = *g {
+            if owner == me {
+                return Err("Nested tx { ... } is not supported".to_string());
+            }
+            g = self
+                .inner
+                .1
+                .wait(g)
+                .map_err(|_| "SQLite tx gate poisoned".to_string())?;
+        }
+        *g = Some(me);
+        Ok(())
+    }
+
+    fn release_tx(&self) {
+        if let Ok(mut g) = self.inner.0.lock() {
+            if *g == Some(std::thread::current().id()) {
+                *g = None;
+                self.inner.1.notify_all();
+            }
+        }
+    }
+
+    fn wait_non_tx(&self) -> Result<(), String> {
+        let me = std::thread::current().id();
+        let mut g = self
+            .inner
+            .0
+            .lock()
+            .map_err(|_| "SQLite tx gate poisoned".to_string())?;
+        while let Some(owner) = *g {
+            if owner == me {
+                return Ok(());
+            }
+            g = self
+                .inner
+                .1
+                .wait(g)
+                .map_err(|_| "SQLite tx gate poisoned".to_string())?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct SqlitePool {
     writer: Arc<Mutex<Connection>>,
     readers: Option<SqliteReadPool>,
+    tx_gate: SqliteWriteGate,
 }
 
 impl SqlitePool {
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Connection>> {
+        let _ = self.tx_gate.wait_non_tx();
         self.writer.lock()
+    }
+
+    fn in_tx(&self) -> bool {
+        self.tx_gate.is_owner()
     }
 
     fn with_read<F, R>(&self, f: F) -> Result<R, String>
     where
         F: FnOnce(&Connection) -> Result<R, String>,
     {
+        if self.tx_gate.is_owner() {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "DB lock poisoned".to_string())?;
+            return f(&conn);
+        }
         if let Some(ref pool) = self.readers {
             pool.with_conn(f)
         } else {
@@ -320,11 +618,112 @@ impl SqlitePool {
 pub enum DbBackend {
     Sqlite(SqlitePool),
     Postgres(PgPool),
+    PgTx(Arc<Mutex<Option<PgClient>>>),
+}
+
+impl DbBackend {
+    fn with_pg_conn<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut PgClient, bool) -> Result<R, String>,
+    {
+        match self {
+            DbBackend::Postgres(pool) => pool.with_pg(|pg| f(pg, false)),
+            DbBackend::PgTx(cell) => {
+                let mut g = cell
+                    .lock()
+                    .map_err(|_| "Postgres tx lock poisoned".to_string())?;
+                let pg = g
+                    .as_mut()
+                    .ok_or_else(|| "Postgres transaction already closed".to_string())?;
+                f(pg, true)
+            }
+            DbBackend::Sqlite(_) => Err("Not a Postgres backend".to_string()),
+        }
+    }
+}
+
+pub enum DbTxGuard {
+    Sqlite {
+        pool: SqlitePool,
+        committed: bool,
+    },
+    Pg {
+        pool: PgPool,
+        cell: Arc<Mutex<Option<PgClient>>>,
+        committed: bool,
+    },
+}
+
+impl DbTxGuard {
+    pub fn commit(mut self) -> Result<(), String> {
+        match &mut self {
+            DbTxGuard::Sqlite { pool, committed } => {
+                let conn = pool
+                    .writer
+                    .lock()
+                    .map_err(|_| "DB lock poisoned".to_string())?;
+                conn.execute("COMMIT", [])
+                    .map_err(|e| format!("DB tx commit error: {}", e))?;
+                *committed = true;
+                drop(conn);
+                pool.tx_gate.release_tx();
+                Ok(())
+            }
+            DbTxGuard::Pg {
+                pool,
+                cell,
+                committed,
+            } => {
+                let mut guard = cell
+                    .lock()
+                    .map_err(|_| "Postgres tx lock poisoned".to_string())?;
+                if let Some(mut c) = guard.take() {
+                    c.batch_execute("COMMIT")
+                        .map_err(|e| format!("Postgres tx commit error: {}", e))?;
+                    *committed = true;
+                    pool.return_client(c);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for DbTxGuard {
+    fn drop(&mut self) {
+        match self {
+            DbTxGuard::Sqlite { pool, committed } => {
+                if !*committed {
+                    if let Ok(conn) = pool.writer.lock() {
+                        let _ = conn.execute("ROLLBACK", []);
+                    }
+                    pool.tx_gate.release_tx();
+                }
+            }
+            DbTxGuard::Pg {
+                pool,
+                cell,
+                committed,
+            } => {
+                if *committed {
+                    return;
+                }
+                let Ok(mut guard) = cell.lock() else {
+                    return;
+                };
+                if let Some(mut c) = guard.take() {
+                    let _ = c.batch_execute("ROLLBACK");
+                    pool.return_client(c);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Database {
     backend: DbBackend,
+    crypto: Option<DbCryptoConfig>,
 }
 
 fn now_secs() -> i64 {
@@ -390,6 +789,15 @@ impl Database {
         )
         .map_err(|e| format!("DB schema error: {}", e))?;
 
+        let _ = conn.execute(
+            "ALTER TABLE _ailanm_records ADD COLUMN row_mac TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE _ailanm_audit ADD COLUMN chain_mac TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
         let path_str = path_ref.to_string_lossy();
         let is_memory = path_ref == Path::new(":memory:") || path_str.starts_with("file::memory:");
         let readers = if is_memory {
@@ -401,7 +809,9 @@ impl Database {
             backend: DbBackend::Sqlite(SqlitePool {
                 writer: Arc::new(Mutex::new(conn)),
                 readers,
+                tx_gate: SqliteWriteGate::new(),
             }),
+            crypto: None,
         })
     }
 
@@ -448,9 +858,127 @@ impl Database {
             )
             .map_err(|e| format!("Postgres schema error: {}", e))?;
 
+        client
+            .batch_execute(
+                "ALTER TABLE _ailanm_records ADD COLUMN IF NOT EXISTS row_mac TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE _ailanm_audit ADD COLUMN IF NOT EXISTS chain_mac TEXT NOT NULL DEFAULT '';",
+            )
+            .map_err(|e| format!("Postgres migration error: {}", e))?;
+
         Ok(Self {
             backend: DbBackend::Postgres(PgPool::new(dsn.to_string(), client)),
+            crypto: None,
         })
+    }
+
+    pub fn with_crypto(mut self, cfg: DbCryptoConfig) -> Self {
+        self.crypto = Some(cfg);
+        self
+    }
+
+    pub fn pg_dsn(&self) -> Option<&str> {
+        match &self.backend {
+            DbBackend::Postgres(pool) => Some(&pool.dsn),
+            _ => None,
+        }
+    }
+
+    pub fn pg_notify(&self, channel: &str, payload: &str) -> Result<(), String> {
+        match &self.backend {
+            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+                pg.execute("SELECT pg_notify($1, $2)", &[&channel, &payload])
+                    .map_err(|e| format!("Postgres NOTIFY error: {}", e))?;
+                Ok(())
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn spawn_pg_listener<F>(dsn: String, channel: String, on_msg: F)
+    where
+        F: Fn(String) + Send + 'static,
+    {
+        if !valid_ident(&channel) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let listen_sql = format!("LISTEN {}", channel);
+            loop {
+                match connect_pg(&dsn) {
+                    Ok(mut client) => {
+                        if let Err(e) = client.batch_execute(&listen_sql) {
+                            eprintln!("[WS BUS WARN] Postgres LISTEN failed: {}", e);
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                        let mut iter = client.notifications();
+                        loop {
+                            match iter.blocking_iter().next() {
+                                Ok(Some(note)) => {
+                                    on_msg(note.payload().to_string());
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    eprintln!("[WS BUS WARN] Postgres listener error: {}", e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[WS BUS WARN] Postgres listener connect error: {}", e);
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+    }
+
+    pub fn begin_tx(&self) -> Result<(Database, DbTxGuard), String> {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
+                pool.tx_gate.acquire_tx()?;
+                let conn = match pool.writer.lock() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        pool.tx_gate.release_tx();
+                        return Err("DB lock poisoned".to_string());
+                    }
+                };
+                if let Err(e) = conn.execute("BEGIN IMMEDIATE", []) {
+                    drop(conn);
+                    pool.tx_gate.release_tx();
+                    return Err(format!("DB begin tx error: {}", e));
+                }
+                Ok((
+                    self.clone(),
+                    DbTxGuard::Sqlite {
+                        pool: pool.clone(),
+                        committed: false,
+                    },
+                ))
+            }
+            DbBackend::Postgres(pool) => {
+                let mut client = pool.checkout_raw()?;
+                if let Err(e) = client.batch_execute("BEGIN") {
+                    pool.return_client(client);
+                    return Err(format!("Postgres begin tx error: {}", e));
+                }
+                let cell = Arc::new(Mutex::new(Some(client)));
+                Ok((
+                    Database {
+                        backend: DbBackend::PgTx(Arc::clone(&cell)),
+                        crypto: self.crypto.clone(),
+                    },
+                    DbTxGuard::Pg {
+                        pool: pool.clone(),
+                        cell,
+                        committed: false,
+                    },
+                ))
+            }
+            DbBackend::PgTx(_) => Err("Nested tx { ... } is not supported".to_string()),
+        }
     }
 
     pub fn insert(&self, table: &str, fields: Map<String, Value>) -> Result<i64, String> {
@@ -458,28 +986,104 @@ impl Database {
             return Err(format!("Invalid table identifier: {}", table));
         }
         let ts = now_secs();
+        let plain_val = Value::Object(fields);
+        let plain_canon = canonical_json_string(&plain_val)?;
 
         match &self.backend {
             DbBackend::Sqlite(c) => {
-                let json_str = serde_json::to_string(&Value::Object(fields))
-                    .map_err(|e| format!("JSON serialize error: {}", e))?;
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
-                conn.execute(
-                    "INSERT INTO _ailanm_records (tbl, data, created_at) VALUES (?1, ?2, ?3)",
-                    params![table, json_str, ts],
-                )
-                .map_err(|e| format!("DB insert error: {}", e))?;
-                Ok(conn.last_insert_rowid())
+                let in_outer = c.in_tx();
+                if self.crypto.is_some() {
+                    if in_outer {
+                        conn.execute("SAVEPOINT ailanm_ins_sp", [])
+                            .map_err(|e| format!("DB savepoint error: {}", e))?;
+                    } else {
+                        conn.execute("BEGIN IMMEDIATE", [])
+                            .map_err(|e| format!("DB begin tx error: {}", e))?;
+                    }
+                }
+                let res: Result<i64, String> = (|| {
+                    let initial_data = if self.crypto.as_ref().is_some_and(|cfg| cfg.encrypt_rows) {
+                        "{}".to_string()
+                    } else {
+                        plain_canon.clone()
+                    };
+                    conn.execute(
+                        "INSERT INTO _ailanm_records (tbl, data, created_at, row_mac) VALUES (?1, ?2, ?3, '')",
+                        params![table, initial_data, ts],
+                    )
+                    .map_err(|e| format!("DB insert error: {}", e))?;
+                    let id = conn.last_insert_rowid();
+                    if let Some(ref cfg) = self.crypto {
+                        let stored_str = if cfg.encrypt_rows {
+                            let env = encrypt_row_envelope(&cfg.enc_key, table, id, &plain_canon)?;
+                            canonical_json_string(&env)?
+                        } else {
+                            plain_canon.clone()
+                        };
+                        let mac = compute_row_mac(&cfg.mac_key, table, id, &stored_str);
+                        conn.execute(
+                            "UPDATE _ailanm_records SET data = ?1, row_mac = ?2 WHERE id = ?3",
+                            params![stored_str, mac, id],
+                        )
+                        .map_err(|e| format!("DB mac update error: {}", e))?;
+                    }
+                    Ok(id)
+                })();
+                if self.crypto.is_some() {
+                    match res {
+                        Ok(id) => {
+                            if in_outer {
+                                conn.execute("RELEASE SAVEPOINT ailanm_ins_sp", [])
+                                    .map_err(|e| format!("DB release savepoint error: {}", e))?;
+                            } else {
+                                conn.execute("COMMIT", [])
+                                    .map_err(|e| format!("DB commit error: {}", e))?;
+                            }
+                            Ok(id)
+                        }
+                        Err(e) => {
+                            if in_outer {
+                                let _ = conn.execute("ROLLBACK TO SAVEPOINT ailanm_ins_sp", []);
+                                let _ = conn.execute("RELEASE SAVEPOINT ailanm_ins_sp", []);
+                            } else {
+                                let _ = conn.execute("ROLLBACK", []);
+                            }
+                            Err(e)
+                        }
+                    }
+                } else {
+                    res
+                }
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
-                let json_val = Value::Object(fields);
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _in_tx| {
+                let initial_val = if self.crypto.as_ref().is_some_and(|cfg| cfg.encrypt_rows) {
+                    Value::Object(Map::new())
+                } else {
+                    plain_val.clone()
+                };
                 let row = pg
                     .query_one(
-                        "INSERT INTO _ailanm_records (tbl, data, created_at) VALUES ($1, $2, $3) RETURNING id",
-                        &[&table, &json_val, &ts],
+                        "INSERT INTO _ailanm_records (tbl, data, created_at, row_mac) VALUES ($1, $2, $3, '') RETURNING id",
+                        &[&table, &initial_val, &ts],
                     )
                     .map_err(|e| format!("Postgres insert error: {}", e))?;
-                Ok(row.get(0))
+                let id: i64 = row.get(0);
+                if let Some(ref cfg) = self.crypto {
+                    let stored_val = if cfg.encrypt_rows {
+                        encrypt_row_envelope(&cfg.enc_key, table, id, &plain_canon)?
+                    } else {
+                        plain_val.clone()
+                    };
+                    let stored_canon = canonical_json_string(&stored_val)?;
+                    let mac = compute_row_mac(&cfg.mac_key, table, id, &stored_canon);
+                    pg.execute(
+                        "UPDATE _ailanm_records SET data = $1, row_mac = $2 WHERE id = $3",
+                        &[&stored_val, &mac, &id],
+                    )
+                    .map_err(|e| format!("Postgres mac update error: {}", e))?;
+                }
+                Ok(id)
             }),
         }
     }
@@ -511,7 +1115,8 @@ impl Database {
                 let mut where_clauses = vec!["tbl = ?1".to_string()];
                 let mut bind_vals: Vec<rusqlite::types::Value> =
                     vec![rusqlite::types::Value::Text(table.to_string())];
-                let mut can_push_limit = search_q.is_none();
+                let encrypt_active = self.crypto.as_ref().is_some_and(|cfg| cfg.encrypt_rows);
+                let mut can_push_limit = search_q.is_none() && self.crypto.is_none();
 
                 for (k, fv) in filter {
                     if matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc") {
@@ -543,7 +1148,7 @@ impl Database {
                         } else {
                             can_push_limit = false;
                         }
-                    } else if valid_ident(k) {
+                    } else if valid_ident(k) && !encrypt_active {
                         can_push_limit = false;
                         match fv {
                             Value::String(s)
@@ -563,7 +1168,7 @@ impl Database {
 
                 let push_sql_pag = can_push_limit && (limit.is_some() || offset > 0);
                 let mut sql = format!(
-                    "SELECT id, data, created_at FROM _ailanm_records WHERE {} ORDER BY id {}",
+                    "SELECT id, data, created_at, row_mac FROM _ailanm_records WHERE {} ORDER BY id {}",
                     where_clauses.join(" AND "),
                     order_dir
                 );
@@ -586,7 +1191,17 @@ impl Database {
                     let id: i64 = row.get(0).map_err(|e| e.to_string())?;
                     let data_str: String = row.get(1).map_err(|e| e.to_string())?;
                     let created_at: i64 = row.get(2).map_err(|e| e.to_string())?;
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                    let row_mac: String = row.get(3).unwrap_or_default();
+                    if let Ok(stored_val) = serde_json::from_str::<Value>(&data_str) {
+                        let Some(mut obj) = decode_verified_row(
+                            self.crypto.as_ref(),
+                            table,
+                            id,
+                            stored_val,
+                            &row_mac,
+                        ) else {
+                            continue;
+                        };
                         obj.insert("id".to_string(), Value::from(id));
                         obj.entry("created_at".to_string())
                             .or_insert_with(|| Value::from(created_at));
@@ -613,13 +1228,14 @@ impl Database {
                     return Ok(results);
                 }
             }
-            DbBackend::Postgres(pool) => {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => {
+                let encrypt_active = self.crypto.as_ref().is_some_and(|cfg| cfg.encrypt_rows);
                 let sql_lim: Option<i64> = limit.map(|l| l as i64);
                 let sql_off: i64 = offset as i64;
                 let mut pg_filter = Map::new();
                 let mut id_filter: Option<i64> = None;
                 let mut created_filter: Option<i64> = None;
-                let mut can_push_all = search_q.is_none();
+                let mut can_push_all = search_q.is_none() && self.crypto.is_none();
 
                 for (k, fv) in filter {
                     if matches!(k.as_str(), "_search" | "_limit" | "_offset" | "_asc") {
@@ -647,7 +1263,7 @@ impl Database {
                         } else {
                             can_push_all = false;
                         }
-                    } else if valid_ident(k) {
+                    } else if valid_ident(k) && !encrypt_active {
                         match fv {
                             Value::String(s)
                                 if !matches!(s.as_str(), "true" | "false" | "null")
@@ -668,7 +1284,7 @@ impl Database {
                 let pg_filter_val = Value::Object(pg_filter);
                 let has_json_filter = !pg_filter_val.as_object().map(|m| m.is_empty()).unwrap_or(true);
 
-                let raw_rows: Vec<(i64, Value, i64)> = pool.with_pg(|pg| {
+                let raw_rows: Vec<(i64, Value, i64, String)> = self.backend.with_pg_conn(|pg, _| {
                     let mut conds = vec!["tbl = $1".to_string()];
                     let mut params_dyn: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&table];
                     if let Some(ref id_n) = id_filter {
@@ -684,7 +1300,7 @@ impl Database {
                         conds.push(format!("data @> ${}", params_dyn.len()));
                     }
                     let mut q = format!(
-                        "SELECT id, data, created_at FROM _ailanm_records WHERE {} ORDER BY id {}",
+                        "SELECT id, data, created_at, row_mac FROM _ailanm_records WHERE {} ORDER BY id {}",
                         conds.join(" AND "),
                         order_dir
                     );
@@ -700,12 +1316,18 @@ impl Database {
                         .map_err(|e| format!("Postgres query error: {}", e))?;
                     Ok(rows
                         .into_iter()
-                        .map(|r| (r.get(0), r.get(1), r.get(2)))
+                        .map(|r| (r.get(0), r.get(1), r.get(2), r.get::<_, String>(3)))
                         .collect())
                 })?;
 
-                for (id, data_val, created_at) in raw_rows {
-                    if let Value::Object(mut obj) = data_val {
+                for (id, data_val, created_at, row_mac) in raw_rows {
+                    if let Some(mut obj) = decode_verified_row(
+                        self.crypto.as_ref(),
+                        table,
+                        id,
+                        data_val,
+                        &row_mac,
+                    ) {
                         obj.insert("id".to_string(), Value::from(id));
                         obj.entry("created_at".to_string())
                             .or_insert_with(|| Value::from(created_at));
@@ -755,7 +1377,7 @@ impl Database {
             .get("_search")
             .and_then(|v| v.as_str())
             .is_some_and(|s| !s.is_empty());
-        if !has_field_filter && !has_search {
+        if !has_field_filter && !has_search && self.crypto.is_none() {
             return match &self.backend {
                 DbBackend::Sqlite(c) => c.with_read(|conn| {
                     conn.query_row(
@@ -765,7 +1387,7 @@ impl Database {
                     )
                     .map_err(|e| format!("DB count error: {}", e))
                 }),
-                DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+                DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                     let row = pg
                         .query_one(
                             "SELECT COUNT(*) FROM _ailanm_records WHERE tbl = $1",
@@ -791,12 +1413,19 @@ impl Database {
         if !valid_ident(table) {
             return Err(format!("Invalid table identifier: {}", table));
         }
+        let encrypt_active = self.crypto.as_ref().is_some_and(|cfg| cfg.encrypt_rows);
 
         match &self.backend {
             DbBackend::Sqlite(c) => {
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
-                conn.execute("BEGIN IMMEDIATE", [])
-                    .map_err(|e| format!("DB begin transaction error: {}", e))?;
+                let in_outer = c.in_tx();
+                if in_outer {
+                    conn.execute("SAVEPOINT ailanm_upd_sp", [])
+                        .map_err(|e| format!("DB savepoint error: {}", e))?;
+                } else {
+                    conn.execute("BEGIN IMMEDIATE", [])
+                        .map_err(|e| format!("DB begin transaction error: {}", e))?;
+                }
                 let res: Result<usize, String> = (|| {
                     let mut where_clauses = vec!["tbl = ?1".to_string()];
                     let mut bind_vals: Vec<rusqlite::types::Value> =
@@ -827,7 +1456,7 @@ impl Database {
                                 where_clauses.push(format!("created_at = ?{}", idx));
                                 bind_vals.push(rusqlite::types::Value::Integer(ts_num));
                             }
-                        } else if valid_ident(k) {
+                        } else if valid_ident(k) && !encrypt_active {
                             if let Value::String(s) = fv {
                                 if !matches!(s.as_str(), "true" | "false" | "null")
                                     && s.parse::<f64>().is_err()
@@ -843,16 +1472,21 @@ impl Database {
                         }
                     }
                     let sql = format!(
-                        "SELECT id, data, created_at FROM _ailanm_records WHERE {}",
+                        "SELECT id, data, created_at, row_mac FROM _ailanm_records WHERE {}",
                         where_clauses.join(" AND ")
                     );
-                    let rows: Vec<(i64, String, i64)> = {
+                    let rows: Vec<(i64, String, i64, String)> = {
                         let mut stmt = conn
                             .prepare(&sql)
                             .map_err(|e| format!("DB prepare error: {}", e))?;
                         let collected = stmt
                             .query_map(rusqlite::params_from_iter(bind_vals.iter()), |row| {
-                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get::<_, String>(3).unwrap_or_default(),
+                                ))
                             })
                             .map_err(|e| format!("DB query error: {}", e))?
                             .collect::<Result<Vec<_>, _>>()
@@ -861,20 +1495,47 @@ impl Database {
                     };
 
                     let mut count = 0usize;
-                    for (id, data_str, created_at) in rows {
-                        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                    for (id, data_str, created_at, row_mac) in rows {
+                        if let Ok(stored_val) = serde_json::from_str::<Value>(&data_str) {
+                            let Some(mut obj) = decode_verified_row(
+                                self.crypto.as_ref(),
+                                table,
+                                id,
+                                stored_val,
+                                &row_mac,
+                            ) else {
+                                continue;
+                            };
                             let mut with_id = obj.clone();
                             with_id.insert("id".to_string(), Value::from(id));
-                            with_id.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
+                            with_id
+                                .entry("created_at".to_string())
+                                .or_insert_with(|| Value::from(created_at));
                             if matches_filter(&with_id, filter) {
                                 for (k, v) in updates {
                                     obj.insert(k.clone(), v.clone());
                                 }
-                                let new_str = serde_json::to_string(&Value::Object(obj))
-                                    .map_err(|e| format!("JSON serialize error: {}", e))?;
+                                let plain_canon = canonical_json_string(&Value::Object(obj))?;
+                                let (new_str, new_mac) = if let Some(ref cfg) = self.crypto {
+                                    let stored = if cfg.encrypt_rows {
+                                        let env = encrypt_row_envelope(
+                                            &cfg.enc_key,
+                                            table,
+                                            id,
+                                            &plain_canon,
+                                        )?;
+                                        canonical_json_string(&env)?
+                                    } else {
+                                        plain_canon
+                                    };
+                                    let mac = compute_row_mac(&cfg.mac_key, table, id, &stored);
+                                    (stored, mac)
+                                } else {
+                                    (plain_canon, String::new())
+                                };
                                 conn.execute(
-                                    "UPDATE _ailanm_records SET data = ?1 WHERE id = ?2",
-                                    params![new_str, id],
+                                    "UPDATE _ailanm_records SET data = ?1, row_mac = ?2 WHERE id = ?3",
+                                    params![new_str, new_mac, id],
                                 )
                                 .map_err(|e| format!("DB update error: {}", e))?;
                                 count += 1;
@@ -885,20 +1546,27 @@ impl Database {
                 })();
                 match res {
                     Ok(cnt) => {
-                        conn.execute("COMMIT", [])
-                            .map_err(|e| format!("DB commit error: {}", e))?;
+                        if in_outer {
+                            conn.execute("RELEASE SAVEPOINT ailanm_upd_sp", [])
+                                .map_err(|e| format!("DB release savepoint error: {}", e))?;
+                        } else {
+                            conn.execute("COMMIT", [])
+                                .map_err(|e| format!("DB commit error: {}", e))?;
+                        }
                         Ok(cnt)
                     }
                     Err(e) => {
-                        let _ = conn.execute("ROLLBACK", []);
+                        if in_outer {
+                            let _ = conn.execute("ROLLBACK TO SAVEPOINT ailanm_upd_sp", []);
+                            let _ = conn.execute("RELEASE SAVEPOINT ailanm_upd_sp", []);
+                        } else {
+                            let _ = conn.execute("ROLLBACK", []);
+                        }
                         Err(e)
                     }
                 }
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
-                let mut tx = pg
-                    .transaction()
-                    .map_err(|e| format!("Postgres transaction error: {}", e))?;
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, in_tx| {
                 let mut pg_filter = Map::new();
                 let mut id_filter: Option<i64> = None;
                 let mut created_filter: Option<i64> = None;
@@ -924,7 +1592,7 @@ impl Database {
                         }) {
                             created_filter = Some(ts_num);
                         }
-                    } else if valid_ident(k) {
+                    } else if valid_ident(k) && !encrypt_active {
                         if let Value::String(s) = fv {
                             if !matches!(s.as_str(), "true" | "false" | "null")
                                 && s.parse::<f64>().is_err()
@@ -951,38 +1619,80 @@ impl Database {
                     conds.push(format!("data @> ${}", params_dyn.len()));
                 }
                 let q = format!(
-                    "SELECT id, data, created_at FROM _ailanm_records WHERE {} FOR UPDATE",
+                    "SELECT id, data, created_at, row_mac FROM _ailanm_records WHERE {} FOR UPDATE",
                     conds.join(" AND ")
                 );
-                let rows = tx
-                    .query(&q, &params_dyn)
-                    .map_err(|e| format!("Postgres query error: {}", e))?;
-                let mut count = 0usize;
-                for row in rows {
-                    let id: i64 = row.get(0);
-                    let data_val: Value = row.get(1);
-                    let created_at: i64 = row.get(2);
-                    if let Value::Object(mut obj) = data_val {
+                if !in_tx {
+                    pg.batch_execute("BEGIN")
+                        .map_err(|e| format!("Postgres begin error: {}", e))?;
+                }
+                let run_res: Result<usize, String> = (|| {
+                    let rows = pg
+                        .query(&q, &params_dyn)
+                        .map_err(|e| format!("Postgres query error: {}", e))?;
+                    let mut count = 0usize;
+                    for row in rows {
+                        let id: i64 = row.get(0);
+                        let data_val: Value = row.get(1);
+                        let created_at: i64 = row.get(2);
+                        let row_mac: String = row.get(3);
+                        let Some(mut obj) = decode_verified_row(
+                            self.crypto.as_ref(),
+                            table,
+                            id,
+                            data_val,
+                            &row_mac,
+                        ) else {
+                            continue;
+                        };
                         let mut with_id = obj.clone();
                         with_id.insert("id".to_string(), Value::from(id));
-                        with_id.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
+                        with_id
+                            .entry("created_at".to_string())
+                            .or_insert_with(|| Value::from(created_at));
                         if matches_filter(&with_id, filter) {
                             for (k, v) in updates {
                                 obj.insert(k.clone(), v.clone());
                             }
-                            let new_val = Value::Object(obj);
-                            tx.execute(
-                                "UPDATE _ailanm_records SET data = $1 WHERE id = $2",
-                                &[&new_val, &id],
+                            let plain_val = Value::Object(obj);
+                            let plain_canon = canonical_json_string(&plain_val)?;
+                            let (new_val, new_mac) = if let Some(ref cfg) = self.crypto {
+                                let stored_val = if cfg.encrypt_rows {
+                                    encrypt_row_envelope(&cfg.enc_key, table, id, &plain_canon)?
+                                } else {
+                                    plain_val
+                                };
+                                let stored_canon = canonical_json_string(&stored_val)?;
+                                let mac = compute_row_mac(&cfg.mac_key, table, id, &stored_canon);
+                                (stored_val, mac)
+                            } else {
+                                (plain_val, String::new())
+                            };
+                            pg.execute(
+                                "UPDATE _ailanm_records SET data = $1, row_mac = $2 WHERE id = $3",
+                                &[&new_val, &new_mac, &id],
                             )
                             .map_err(|e| format!("Postgres update error: {}", e))?;
                             count += 1;
                         }
                     }
+                    Ok(count)
+                })();
+                if !in_tx {
+                    match run_res {
+                        Ok(cnt) => {
+                            pg.batch_execute("COMMIT")
+                                .map_err(|e| format!("Postgres commit error: {}", e))?;
+                            Ok(cnt)
+                        }
+                        Err(e) => {
+                            let _ = pg.batch_execute("ROLLBACK");
+                            Err(e)
+                        }
+                    }
+                } else {
+                    run_res
                 }
-                tx.commit()
-                    .map_err(|e| format!("Postgres commit error: {}", e))?;
-                Ok(count)
             }),
         }
     }
@@ -991,12 +1701,19 @@ impl Database {
         if !valid_ident(table) {
             return Err(format!("Invalid table identifier: {}", table));
         }
+        let encrypt_active = self.crypto.as_ref().is_some_and(|cfg| cfg.encrypt_rows);
 
         match &self.backend {
             DbBackend::Sqlite(c) => {
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
-                conn.execute("BEGIN IMMEDIATE", [])
-                    .map_err(|e| format!("DB begin transaction error: {}", e))?;
+                let in_outer = c.in_tx();
+                if in_outer {
+                    conn.execute("SAVEPOINT ailanm_del_sp", [])
+                        .map_err(|e| format!("DB savepoint error: {}", e))?;
+                } else {
+                    conn.execute("BEGIN IMMEDIATE", [])
+                        .map_err(|e| format!("DB begin transaction error: {}", e))?;
+                }
                 let res: Result<usize, String> = (|| {
                     let mut where_clauses = vec!["tbl = ?1".to_string()];
                     let mut bind_vals: Vec<rusqlite::types::Value> =
@@ -1027,7 +1744,7 @@ impl Database {
                                 where_clauses.push(format!("created_at = ?{}", idx));
                                 bind_vals.push(rusqlite::types::Value::Integer(ts_num));
                             }
-                        } else if valid_ident(k) {
+                        } else if valid_ident(k) && !encrypt_active {
                             if let Value::String(s) = fv {
                                 if !matches!(s.as_str(), "true" | "false" | "null")
                                     && s.parse::<f64>().is_err()
@@ -1043,16 +1760,21 @@ impl Database {
                         }
                     }
                     let sql = format!(
-                        "SELECT id, data, created_at FROM _ailanm_records WHERE {}",
+                        "SELECT id, data, created_at, row_mac FROM _ailanm_records WHERE {}",
                         where_clauses.join(" AND ")
                     );
-                    let rows: Vec<(i64, String, i64)> = {
+                    let rows: Vec<(i64, String, i64, String)> = {
                         let mut stmt = conn
                             .prepare(&sql)
                             .map_err(|e| format!("DB prepare error: {}", e))?;
                         let collected = stmt
                             .query_map(rusqlite::params_from_iter(bind_vals.iter()), |row| {
-                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get::<_, String>(3).unwrap_or_default(),
+                                ))
                             })
                             .map_err(|e| format!("DB query error: {}", e))?
                             .collect::<Result<Vec<_>, _>>()
@@ -1061,10 +1783,20 @@ impl Database {
                     };
 
                     let mut count = 0usize;
-                    for (id, data_str, created_at) in rows {
-                        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data_str) {
+                    for (id, data_str, created_at, row_mac) in rows {
+                        if let Ok(stored_val) = serde_json::from_str::<Value>(&data_str) {
+                            let Some(mut obj) = decode_verified_row(
+                                self.crypto.as_ref(),
+                                table,
+                                id,
+                                stored_val,
+                                &row_mac,
+                            ) else {
+                                continue;
+                            };
                             obj.insert("id".to_string(), Value::from(id));
-                            obj.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
+                            obj.entry("created_at".to_string())
+                                .or_insert_with(|| Value::from(created_at));
                             if matches_filter(&obj, filter) {
                                 conn.execute("DELETE FROM _ailanm_records WHERE id = ?1", params![id])
                                     .map_err(|e| format!("DB delete error: {}", e))?;
@@ -1076,20 +1808,27 @@ impl Database {
                 })();
                 match res {
                     Ok(cnt) => {
-                        conn.execute("COMMIT", [])
-                            .map_err(|e| format!("DB commit error: {}", e))?;
+                        if in_outer {
+                            conn.execute("RELEASE SAVEPOINT ailanm_del_sp", [])
+                                .map_err(|e| format!("DB release savepoint error: {}", e))?;
+                        } else {
+                            conn.execute("COMMIT", [])
+                                .map_err(|e| format!("DB commit error: {}", e))?;
+                        }
                         Ok(cnt)
                     }
                     Err(e) => {
-                        let _ = conn.execute("ROLLBACK", []);
+                        if in_outer {
+                            let _ = conn.execute("ROLLBACK TO SAVEPOINT ailanm_del_sp", []);
+                            let _ = conn.execute("RELEASE SAVEPOINT ailanm_del_sp", []);
+                        } else {
+                            let _ = conn.execute("ROLLBACK", []);
+                        }
                         Err(e)
                     }
                 }
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
-                let mut tx = pg
-                    .transaction()
-                    .map_err(|e| format!("Postgres transaction error: {}", e))?;
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, in_tx| {
                 let mut pg_filter = Map::new();
                 let mut id_filter: Option<i64> = None;
                 let mut created_filter: Option<i64> = None;
@@ -1115,7 +1854,7 @@ impl Database {
                         }) {
                             created_filter = Some(ts_num);
                         }
-                    } else if valid_ident(k) {
+                    } else if valid_ident(k) && !encrypt_active {
                         if let Value::String(s) = fv {
                             if !matches!(s.as_str(), "true" | "false" | "null")
                                 && s.parse::<f64>().is_err()
@@ -1142,30 +1881,58 @@ impl Database {
                     conds.push(format!("data @> ${}", params_dyn.len()));
                 }
                 let q = format!(
-                    "SELECT id, data, created_at FROM _ailanm_records WHERE {} FOR UPDATE",
+                    "SELECT id, data, created_at, row_mac FROM _ailanm_records WHERE {} FOR UPDATE",
                     conds.join(" AND ")
                 );
-                let rows = tx
-                    .query(&q, &params_dyn)
-                    .map_err(|e| format!("Postgres query error: {}", e))?;
-                let mut count = 0usize;
-                for row in rows {
-                    let id: i64 = row.get(0);
-                    let data_val: Value = row.get(1);
-                    let created_at: i64 = row.get(2);
-                    if let Value::Object(mut obj) = data_val {
+                if !in_tx {
+                    pg.batch_execute("BEGIN")
+                        .map_err(|e| format!("Postgres begin error: {}", e))?;
+                }
+                let run_res: Result<usize, String> = (|| {
+                    let rows = pg
+                        .query(&q, &params_dyn)
+                        .map_err(|e| format!("Postgres query error: {}", e))?;
+                    let mut count = 0usize;
+                    for row in rows {
+                        let id: i64 = row.get(0);
+                        let data_val: Value = row.get(1);
+                        let created_at: i64 = row.get(2);
+                        let row_mac: String = row.get(3);
+                        let Some(mut obj) = decode_verified_row(
+                            self.crypto.as_ref(),
+                            table,
+                            id,
+                            data_val,
+                            &row_mac,
+                        ) else {
+                            continue;
+                        };
                         obj.insert("id".to_string(), Value::from(id));
-                        obj.entry("created_at".to_string()).or_insert_with(|| Value::from(created_at));
+                        obj.entry("created_at".to_string())
+                            .or_insert_with(|| Value::from(created_at));
                         if matches_filter(&obj, filter) {
-                            tx.execute("DELETE FROM _ailanm_records WHERE id = $1", &[&id])
+                            pg.execute("DELETE FROM _ailanm_records WHERE id = $1", &[&id])
                                 .map_err(|e| format!("Postgres delete error: {}", e))?;
                             count += 1;
                         }
                     }
+                    Ok(count)
+                })();
+                if !in_tx {
+                    match run_res {
+                        Ok(cnt) => {
+                            pg.batch_execute("COMMIT")
+                                .map_err(|e| format!("Postgres commit error: {}", e))?;
+                            Ok(cnt)
+                        }
+                        Err(e) => {
+                            let _ = pg.batch_execute("ROLLBACK");
+                            Err(e)
+                        }
+                    }
+                } else {
+                    run_res
                 }
-                tx.commit()
-                    .map_err(|e| format!("Postgres commit error: {}", e))?;
-                Ok(count)
             }),
         }
     }
@@ -1192,7 +1959,7 @@ impl Database {
                 )
                 .map_err(|e| format!("Reset token insert error: {}", e))?;
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 pg.execute(
                     "UPDATE _ailanm_resets SET used = 1 WHERE LOWER(email) = LOWER($1) AND used = 0",
                     &[&email],
@@ -1226,7 +1993,7 @@ impl Database {
                     Err(e) => Err(format!("Reset token update error: {}", e)),
                 }
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 let found = pg
                     .query_opt(
                         "UPDATE _ailanm_resets SET used = 1 WHERE token_hash = $1 AND used = 0 AND expires_at >= $2 RETURNING email",
@@ -1258,7 +2025,7 @@ impl Database {
                 )
                 .map_err(|e| format!("OTP insert error: {}", e))?;
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 pg.execute(
                     "INSERT INTO _ailanm_otps (target, otp_hash, expires_at, attempts) VALUES ($1, $2, $3, 0)
                      ON CONFLICT(target) DO UPDATE SET otp_hash=EXCLUDED.otp_hash, expires_at=EXCLUDED.expires_at, attempts=0",
@@ -1330,7 +2097,7 @@ impl Database {
                 }
                 res
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 let mut tx = pg
                     .transaction()
                     .map_err(|e| format!("OTP transaction error: {}", e))?;
@@ -1379,19 +2146,47 @@ impl Database {
         match &self.backend {
             DbBackend::Sqlite(c) => {
                 if let Ok(conn) = c.lock() {
+                    let chain_mac = if let Some(ref cfg) = self.crypto {
+                        let prev: String = conn
+                            .query_row(
+                                "SELECT chain_mac FROM _ailanm_audit ORDER BY id DESC LIMIT 1",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or_else(|_| "GENESIS".to_string());
+                        let prev_ref = if prev.is_empty() { "GENESIS" } else { &prev };
+                        compute_audit_chain_mac(&cfg.audit_key, prev_ref, ts, actor, action, detail)
+                    } else {
+                        String::new()
+                    };
                     if let Err(e) = conn.execute(
-                        "INSERT INTO _ailanm_audit (ts, actor, action, detail) VALUES (?1, ?2, ?3, ?4)",
-                        params![ts, actor, action, detail],
+                        "INSERT INTO _ailanm_audit (ts, actor, action, detail, chain_mac) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![ts, actor, action, detail, chain_mac],
                     ) {
                         eprintln!("[AUDIT WARN] SQLite audit log failed: {}", e);
                     }
                 }
             }
-            DbBackend::Postgres(pool) => {
-                if let Err(e) = pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => {
+                if let Err(e) = self.backend.with_pg_conn(|pg, _| {
+                    let chain_mac = if let Some(ref cfg) = self.crypto {
+                        let prev: String = pg
+                            .query_opt(
+                                "SELECT chain_mac FROM _ailanm_audit ORDER BY id DESC LIMIT 1",
+                                &[],
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|r| r.get::<_, String>(0))
+                            .unwrap_or_else(|| "GENESIS".to_string());
+                        let prev_ref = if prev.is_empty() { "GENESIS" } else { &prev };
+                        compute_audit_chain_mac(&cfg.audit_key, prev_ref, ts, actor, action, detail)
+                    } else {
+                        String::new()
+                    };
                     pg.execute(
-                        "INSERT INTO _ailanm_audit (ts, actor, action, detail) VALUES ($1, $2, $3, $4)",
-                        &[&ts, &actor, &action, &detail],
+                        "INSERT INTO _ailanm_audit (ts, actor, action, detail, chain_mac) VALUES ($1, $2, $3, $4, $5)",
+                        &[&ts, &actor, &action, &detail, &chain_mac],
                     )
                     .map_err(|e| format!("Postgres audit log failed: {}", e))?;
                     Ok(())
@@ -1399,6 +2194,244 @@ impl Database {
                     eprintln!("[AUDIT WARN] {}", e);
                 }
             }
+        }
+    }
+
+    /// Sign all unsigned rows in `_ailanm_records` (and optionally encrypt plaintext rows into `◈ENC1`)
+    /// and chain any unchained entries in `_ailanm_audit`. Requires `with_crypto(...)` to be configured.
+    pub fn sign_db(&self, encrypt_rows: bool) -> Result<(usize, usize, usize), String> {
+        let cfg = self
+            .crypto
+            .as_ref()
+            .ok_or_else(|| "DB crypto key is not initialized".to_string())?;
+        let mut rows_signed = 0usize;
+        let mut rows_encrypted = 0usize;
+        let mut audit_chained = 0usize;
+
+        match &self.backend {
+            DbBackend::Sqlite(c) => {
+                let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                conn.execute("BEGIN IMMEDIATE", [])
+                    .map_err(|e| format!("DB begin tx error: {}", e))?;
+                let res: Result<(), String> = (|| {
+                    let rows: Vec<(i64, String, String, String)> = {
+                        let mut stmt = conn
+                            .prepare("SELECT id, tbl, data, row_mac FROM _ailanm_records ORDER BY id ASC")
+                            .map_err(|e| format!("DB prepare error: {}", e))?;
+                        let collected = stmt
+                            .query_map([], |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get::<_, String>(3).unwrap_or_default(),
+                                ))
+                            })
+                            .map_err(|e| format!("DB query error: {}", e))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("DB row error: {}", e))?;
+                        collected
+                    };
+                    for (id, tbl, data_str, row_mac) in rows {
+                        let stored_val: Value = serde_json::from_str(&data_str)
+                            .map_err(|e| format!("Corrupt JSON on row {}: {}", id, e))?;
+                        let is_enc = stored_val
+                            .as_object()
+                            .and_then(|m| m.get("_enc"))
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.starts_with(DB_ENC_PREFIX));
+                        let stored_canon = canonical_json_string(&stored_val)?;
+                        if !row_mac.is_empty()
+                            && !verify_row_mac(&cfg.mac_key, &tbl, id, &stored_canon, &row_mac)
+                        {
+                            return Err(format!(
+                                "Refusing to sign tampered row tbl={} id={} (existing MAC mismatch)",
+                                tbl, id
+                            ));
+                        }
+                        if encrypt_rows && !is_enc {
+                            let env = encrypt_row_envelope(&cfg.enc_key, &tbl, id, &stored_canon)?;
+                            let env_str = canonical_json_string(&env)?;
+                            let mac = compute_row_mac(&cfg.mac_key, &tbl, id, &env_str);
+                            conn.execute(
+                                "UPDATE _ailanm_records SET data = ?1, row_mac = ?2 WHERE id = ?3",
+                                params![env_str, mac, id],
+                            )
+                            .map_err(|e| format!("DB encrypt/sign update error: {}", e))?;
+                            rows_encrypted += 1;
+                            rows_signed += 1;
+                        } else if row_mac.is_empty() {
+                            let mac = compute_row_mac(&cfg.mac_key, &tbl, id, &stored_canon);
+                            conn.execute(
+                                "UPDATE _ailanm_records SET data = ?1, row_mac = ?2 WHERE id = ?3",
+                                params![stored_canon, mac, id],
+                            )
+                            .map_err(|e| format!("DB sign update error: {}", e))?;
+                            rows_signed += 1;
+                        }
+                    }
+
+                    let audits: Vec<(i64, i64, String, String, String, String)> = {
+                        let mut stmt = conn
+                            .prepare("SELECT id, ts, actor, action, detail, chain_mac FROM _ailanm_audit ORDER BY id ASC")
+                            .map_err(|e| format!("Audit prepare error: {}", e))?;
+                        let collected = stmt
+                            .query_map([], |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get::<_, String>(5).unwrap_or_default(),
+                                ))
+                            })
+                            .map_err(|e| format!("Audit query error: {}", e))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("Audit row error: {}", e))?;
+                        collected
+                    };
+                    let mut prev = "GENESIS".to_string();
+                    for (id, ts, actor, action, detail, cm) in audits {
+                        let expected = compute_audit_chain_mac(
+                            &cfg.audit_key,
+                            &prev,
+                            ts,
+                            &actor,
+                            &action,
+                            &detail,
+                        );
+                        if cm.is_empty() {
+                            conn.execute(
+                                "UPDATE _ailanm_audit SET chain_mac = ?1 WHERE id = ?2",
+                                params![expected, id],
+                            )
+                            .map_err(|e| format!("Audit chain update error: {}", e))?;
+                            audit_chained += 1;
+                            prev = expected;
+                        } else {
+                            prev = cm;
+                        }
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        conn.execute("COMMIT", [])
+                            .map_err(|e| format!("DB commit error: {}", e))?;
+                        Ok((rows_signed, rows_encrypted, audit_chained))
+                    }
+                    Err(e) => {
+                        let _ = conn.execute("ROLLBACK", []);
+                        Err(e)
+                    }
+                }
+            }
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, in_tx| {
+                if !in_tx {
+                    pg.batch_execute("BEGIN")
+                        .map_err(|e| format!("Postgres begin error: {}", e))?;
+                }
+                let res: Result<(), String> = (|| {
+                    let rows = pg
+                        .query(
+                            "SELECT id, tbl, data, row_mac FROM _ailanm_records ORDER BY id ASC FOR UPDATE",
+                            &[],
+                        )
+                        .map_err(|e| format!("Postgres query error: {}", e))?;
+                    for row in rows {
+                        let id: i64 = row.get(0);
+                        let tbl: String = row.get(1);
+                        let stored_val: Value = row.get(2);
+                        let row_mac: String = row.get(3);
+                        let is_enc = stored_val
+                            .as_object()
+                            .and_then(|m| m.get("_enc"))
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.starts_with(DB_ENC_PREFIX));
+                        let stored_canon = canonical_json_string(&stored_val)?;
+                        if !row_mac.is_empty()
+                            && !verify_row_mac(&cfg.mac_key, &tbl, id, &stored_canon, &row_mac)
+                        {
+                            return Err(format!(
+                                "Refusing to sign tampered row tbl={} id={} (existing MAC mismatch)",
+                                tbl, id
+                            ));
+                        }
+                        if encrypt_rows && !is_enc {
+                            let env = encrypt_row_envelope(&cfg.enc_key, &tbl, id, &stored_canon)?;
+                            let env_canon = canonical_json_string(&env)?;
+                            let mac = compute_row_mac(&cfg.mac_key, &tbl, id, &env_canon);
+                            pg.execute(
+                                "UPDATE _ailanm_records SET data = $1, row_mac = $2 WHERE id = $3",
+                                &[&env, &mac, &id],
+                            )
+                            .map_err(|e| format!("Postgres encrypt/sign error: {}", e))?;
+                            rows_encrypted += 1;
+                            rows_signed += 1;
+                        } else if row_mac.is_empty() {
+                            let mac = compute_row_mac(&cfg.mac_key, &tbl, id, &stored_canon);
+                            pg.execute(
+                                "UPDATE _ailanm_records SET row_mac = $1 WHERE id = $2",
+                                &[&mac, &id],
+                            )
+                            .map_err(|e| format!("Postgres sign error: {}", e))?;
+                            rows_signed += 1;
+                        }
+                    }
+
+                    let audits = pg
+                        .query(
+                            "SELECT id, ts, actor, action, detail, chain_mac FROM _ailanm_audit ORDER BY id ASC FOR UPDATE",
+                            &[],
+                        )
+                        .map_err(|e| format!("Postgres audit query error: {}", e))?;
+                    let mut prev = "GENESIS".to_string();
+                    for row in audits {
+                        let id: i64 = row.get(0);
+                        let ts: i64 = row.get(1);
+                        let actor: String = row.get(2);
+                        let action: String = row.get(3);
+                        let detail: String = row.get(4);
+                        let cm: String = row.get(5);
+                        let expected = compute_audit_chain_mac(
+                            &cfg.audit_key,
+                            &prev,
+                            ts,
+                            &actor,
+                            &action,
+                            &detail,
+                        );
+                        if cm.is_empty() {
+                            pg.execute(
+                                "UPDATE _ailanm_audit SET chain_mac = $1 WHERE id = $2",
+                                &[&expected, &id],
+                            )
+                            .map_err(|e| format!("Postgres audit chain error: {}", e))?;
+                            audit_chained += 1;
+                            prev = expected;
+                        } else {
+                            prev = cm;
+                        }
+                    }
+                    Ok(())
+                })();
+                if !in_tx {
+                    match res {
+                        Ok(()) => {
+                            pg.batch_execute("COMMIT")
+                                .map_err(|e| format!("Postgres commit error: {}", e))?;
+                            Ok((rows_signed, rows_encrypted, audit_chained))
+                        }
+                        Err(e) => {
+                            let _ = pg.batch_execute("ROLLBACK");
+                            Err(e)
+                        }
+                    }
+                } else {
+                    res.map(|()| (rows_signed, rows_encrypted, audit_chained))
+                }
+            }),
         }
     }
 
@@ -1413,7 +2446,7 @@ impl Database {
                     Err(e) => Err(format!("SQLite kv_get error: {}", e)),
                 }
             }),
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 let row = pg
                     .query_opt("SELECT v FROM _ailanm_kv WHERE k = $1", &[&key])
                     .map_err(|e| format!("Postgres kv_get error: {}", e))?;
@@ -1433,7 +2466,7 @@ impl Database {
                 .map_err(|e| format!("DB kv_set error: {}", e))?;
                 Ok(())
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 pg.execute(
                     "INSERT INTO _ailanm_kv (k, v) VALUES ($1, $2) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v",
                     &[&key, &val],
@@ -1455,7 +2488,7 @@ impl Database {
                 .map_err(|e| format!("DB revoke_jti error: {}", e))?;
                 Ok(())
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 pg.execute(
                     "INSERT INTO _ailanm_revoked (jti, exp) VALUES ($1, $2) ON CONFLICT(jti) DO UPDATE SET exp=EXCLUDED.exp",
                     &[&jti, &exp],
@@ -1480,7 +2513,7 @@ impl Database {
                     Err(e) => Err(format!("SQLite revocation check error: {}", e)),
                 }
             }),
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 let row = pg
                     .query_opt(
                         "SELECT 1 FROM _ailanm_revoked WHERE jti = $1 AND exp >= $2",
@@ -1511,8 +2544,8 @@ impl Database {
                     );
                 }
             }
-            DbBackend::Postgres(pool) => {
-                let _ = pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => {
+                let _ = self.backend.with_pg_conn(|pg, _| {
                     let _ = pg.execute(
                         "DELETE FROM _ailanm_resets WHERE used = 1 OR expires_at < $1",
                         &[&now],
@@ -1611,7 +2644,7 @@ impl Database {
                     res?;
                 }
             }
-            DbBackend::Postgres(pool) => pool.with_pg(|pg| {
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => self.backend.with_pg_conn(|pg, _| {
                 let mut tx = pg
                     .transaction()
                     .map_err(|e| format!("Postgres transaction error: {}", e))?;
@@ -1812,5 +2845,114 @@ mod tests {
             Some("disable")
         );
         assert_eq!(parse_sslmode("postgres://user:sslmode=disable@prod/db"), None);
+    }
+
+    #[test]
+    fn test_row_mac_detects_role_tampering() {
+        let mut cfg = DbCryptoConfig {
+            mac_key: Zeroizing::new([0x11; 32]),
+            enc_key: Zeroizing::new([0x22; 32]),
+            audit_key: Zeroizing::new([0x33; 32]),
+            encrypt_rows: false,
+            allow_unsigned: false,
+        };
+        let db = Database::open(":memory:").unwrap().with_crypto(cfg.clone());
+        let mut row = Map::new();
+        row.insert("email".into(), Value::String("alice@example.com".into()));
+        row.insert("role".into(), Value::String("member".into()));
+        let id = db.insert("users", row).unwrap();
+
+        let found = db.select("users", &Map::new()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["role"], "member");
+
+        // Attacker tampers role directly in SQLite without the token
+        if let DbBackend::Sqlite(ref pool) = db.backend {
+            let conn = pool.writer.lock().unwrap();
+            conn.execute(
+                "UPDATE _ailanm_records SET data = '{\"email\":\"alice@example.com\",\"role\":\"admin\"}' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        // Runtime MUST reject the tampered row!
+        let after = db.select("users", &Map::new()).unwrap();
+        assert_eq!(after.len(), 0);
+        cfg.allow_unsigned = true;
+        let _ = cfg;
+    }
+
+    #[test]
+    fn test_encrypt_db_full_row_encryption_and_sign_db() {
+        let legacy = Database::open(":memory:").unwrap();
+        let mut r1 = Map::new();
+        r1.insert("name".into(), Value::String("SecretAlice".into()));
+        r1.insert("role".into(), Value::String("admin".into()));
+        legacy.insert("users", r1).unwrap();
+        legacy.log_audit("admin", "init", "created");
+
+        let cfg = DbCryptoConfig {
+            mac_key: Zeroizing::new([0x44; 32]),
+            enc_key: Zeroizing::new([0x55; 32]),
+            audit_key: Zeroizing::new([0x66; 32]),
+            encrypt_rows: true,
+            allow_unsigned: false,
+        };
+        let secured = legacy.with_crypto(cfg);
+        // Before sign_db, unsigned legacy row is rejected (fail-closed)
+        assert_eq!(secured.select("users", &Map::new()).unwrap().len(), 0);
+
+        // Migrate with sign_db(true) -> encrypts & signs legacy row + chains audit
+        let (signed, enc, chained) = secured.sign_db(true).unwrap();
+        assert_eq!((signed, enc, chained), (1, 1, 1));
+
+        // Verify raw SQLite data has zero plaintext
+        if let DbBackend::Sqlite(ref pool) = secured.backend {
+            let conn = pool.writer.lock().unwrap();
+            let raw: String = conn
+                .query_row("SELECT data FROM _ailanm_records LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert!(raw.contains("◈ENC1:"), "expected ◈ENC1 envelope, got {}", raw);
+            assert!(!raw.contains("SecretAlice"));
+            assert!(!raw.contains("admin"));
+        }
+
+        // Verified select decrypts and filters cleanly
+        let mut flt = Map::new();
+        flt.insert("role".into(), Value::String("admin".into()));
+        let rows = secured.select("users", &flt).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "SecretAlice");
+    }
+
+    #[test]
+    fn test_atomic_db_tx_commit_and_rollback() {
+        let db = Database::open(":memory:").unwrap();
+        // Rolled back transaction
+        {
+            let (tx_db, _guard) = db.begin_tx().unwrap();
+            let mut m = Map::new();
+            m.insert("k".into(), Value::String("rolled_back".into()));
+            tx_db.insert("items", m).unwrap();
+            // drop _guard without commit -> automatic ROLLBACK
+        }
+        assert_eq!(db.select("items", &Map::new()).unwrap().len(), 0);
+
+        // Committed transaction with insert + update
+        {
+            let (tx_db, guard) = db.begin_tx().unwrap();
+            let mut m = Map::new();
+            m.insert("k".into(), Value::String("v1".into()));
+            tx_db.insert("items", m).unwrap();
+            let mut flt = Map::new();
+            flt.insert("k".into(), Value::String("v1".into()));
+            let mut upd = Map::new();
+            upd.insert("k".into(), Value::String("v2".into()));
+            tx_db.update("items", &flt, &upd).unwrap();
+            guard.commit().unwrap();
+        }
+        let rows = db.select("items", &Map::new()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["k"], "v2");
     }
 }

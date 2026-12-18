@@ -170,6 +170,8 @@ pub enum Stmt {
         table: String,
         filter: Expr,
     },
+    /// ⌘58{<stmts>} — Atomic database transaction (auto-rollback on error or HTTP >= 400)
+    DbTx(Vec<Stmt>),
     ExtBridge {
         reg: usize,
         bridge: String,
@@ -208,18 +210,24 @@ pub struct Route {
     pub extra_method: Option<String>,
     pub path: String,
     pub body: Vec<Stmt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_module: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CronJob {
     pub interval_secs: u64,
     pub body: Vec<Stmt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_module: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserFn {
     pub name: String,
     pub body: Vec<Stmt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_module: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -233,6 +241,20 @@ pub struct AppProgram {
     pub crons: Vec<CronJob>,
     #[serde(default)]
     pub fns: Vec<UserFn>,
+}
+
+impl AppProgram {
+    pub fn strip_source_modules(&mut self) {
+        for r in &mut self.routes {
+            r.source_module = None;
+        }
+        for c in &mut self.crons {
+            c.source_module = None;
+        }
+        for f in &mut self.fns {
+            f.source_module = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,6 +449,7 @@ pub fn parse_ir1(input: &str) -> Result<AppProgram, IrError> {
             fns.push(UserFn {
                 name: fn_name,
                 body: parse_stmt_list(block)?,
+                source_module: None,
             });
         } else if let Some(rest) = seg.strip_prefix("⌘19[") {
             let close_br = rest.find(']').ok_or(IrError {
@@ -448,6 +471,7 @@ pub fn parse_ir1(input: &str) -> Result<AppProgram, IrError> {
             crons.push(CronJob {
                 interval_secs: secs.max(1),
                 body: parse_stmt_list(block)?,
+                source_module: None,
             });
         } else {
             return Err(IrError {
@@ -502,6 +526,7 @@ fn parse_route(is_post: bool, extra_method: Option<String>, rest: &str) -> Resul
         extra_method,
         path,
         body,
+        source_module: None,
     })
 }
 
@@ -1025,6 +1050,17 @@ fn parse_stmt(s: &str) -> Result<Stmt, IrError> {
             table: decode_hex_utf8(args[0])?,
             filter: parse_expr(args[1])?,
         });
+    }
+    if let Some(rest) = s.strip_prefix("⌘58") {
+        let rest = rest.trim();
+        let inner = rest
+            .strip_prefix('{')
+            .and_then(|x| x.strip_suffix('}'))
+            .ok_or(IrError {
+                code: "ERR_OP_58",
+                detail: "⌘58{<stmts>} requires a brace-delimited transaction body".into(),
+            })?;
+        return Ok(Stmt::DbTx(parse_stmt_list(inner)?));
     }
     if let Some(inner) = strip_call(s, "⌘90")? {
         return Ok(Stmt::ReturnJson(parse_expr(inner)?));
@@ -1672,6 +1708,11 @@ fn remap_stmt_ops(stmt: &mut Stmt, table: &[u8]) {
         | Stmt::DbDelete { filter, .. } => {
             remap_expr_ops(filter, table);
         }
+        Stmt::DbTx(body) => {
+            for b in body {
+                remap_stmt_ops(b, table);
+            }
+        }
         Stmt::DbUpdate {
             filter, updates, ..
         } => {
@@ -1818,6 +1859,7 @@ Route Statements (separated by ';' or '|'):
   ⌘51(<lit_table>,{<lit_k>:<expr>,...})  Insert row into DB table
   ⌘52(<lit_table>,<filter>,<updates>)    Update DB rows
   ⌘53(<lit_table>,<filter>)              Delete DB rows
+  ⌘58{<stmts>}                           Atomic DB transaction (auto-rollback on error/deny)
   ⌘56(<action_expr>,<detail_expr>)       Write immutable enterprise audit log entry
   ⌘90(<expr>)                            Return JSON response
   ⌘91(<event_expr>,<data_expr>)          Return Server-Sent Events (SSE text/event-stream)
@@ -2111,6 +2153,7 @@ fn fmt_stmt_ir1(s: &Stmt) -> Result<String, IrError> {
             fmt_expr_ir1(updates)?
         ),
         Stmt::DbDelete { table, filter } => format!("⌘53({},{})", encode_ir_lit(table), fmt_expr_ir1(filter)?),
+        Stmt::DbTx(body) => format!("⌘58{{{}}}", fmt_stmts_ir1(body)?),
         Stmt::ExtBridge {
             reg,
             bridge,

@@ -178,6 +178,26 @@ impl AuthEngine {
         format!("bi_{}", &mac.to_hex()[..32])
     }
 
+    /// Derive domain-separated 256-bit key for `_ailanm_records` row-level BLAKE3 MACs.
+    pub fn derive_db_mac_key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key("AILanm::DbRowMac::v1", &*self.session_key))
+    }
+
+    /// Derive domain-separated 256-bit key for full-row `--encrypt-db` (`◈ENC1`) XChaCha20-Poly1305.
+    pub fn derive_db_enc_key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key("AILanm::DbRowEnc::v1", &*self.session_key))
+    }
+
+    /// Derive domain-separated 256-bit key for `_ailanm_audit` tamper-evident hash chain.
+    pub fn derive_audit_chain_key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key("AILanm::AuditChain::v1", &*self.session_key))
+    }
+
+    /// Derive domain-separated 256-bit key for encrypted PostgreSQL `LISTEN/NOTIFY` WebSocket bus.
+    pub fn derive_ws_bus_key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key("AILanm::WsBus::v1", &*self.session_key))
+    }
+
     pub fn issue_csp_nonce() -> String {
         let mut b = [0u8; 16];
         OsRng.fill_bytes(&mut b);

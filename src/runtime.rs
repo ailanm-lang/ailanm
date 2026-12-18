@@ -23,7 +23,13 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    XChaCha20Poly1305, XNonce,
+};
 use tokio::sync::broadcast;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub struct RuntimeConfig {
@@ -58,6 +64,58 @@ impl Default for RuntimeConfig {
     }
 }
 
+pub const WS_BUS_CHANNEL: &str = "ailanm_ws_v1";
+const WS_BUS_PREFIX: &str = "◈WS1:";
+const WS_BUS_AAD: &[u8] = b"ailanm_ws_v1";
+
+pub fn generate_node_id() -> String {
+    let mut b = [0u8; 12];
+    OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+pub fn encrypt_ws_bus_msg(key: &[u8; 32], plaintext: &str) -> Result<String, String> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let mut nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: WS_BUS_AAD,
+            },
+        )
+        .map_err(|_| "ws bus encrypt failed".to_string())?;
+    let mut raw = Vec::with_capacity(24 + ct.len());
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&ct);
+    Ok(format!("{}{}", WS_BUS_PREFIX, URL_SAFE_NO_PAD.encode(raw)))
+}
+
+pub fn decrypt_ws_bus_msg(key: &[u8; 32], envelope: &str) -> Result<String, String> {
+    let body = envelope
+        .strip_prefix(WS_BUS_PREFIX)
+        .ok_or_else(|| "invalid ws bus prefix".to_string())?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(body)
+        .map_err(|_| "invalid ws bus base64".to_string())?;
+    if raw.len() < 24 + 16 {
+        return Err("truncated ws bus frame".to_string());
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let pt = cipher
+        .decrypt(
+            XNonce::from_slice(&raw[..24]),
+            Payload {
+                msg: &raw[24..],
+                aad: WS_BUS_AAD,
+            },
+        )
+        .map_err(|_| "ws bus decrypt/auth failed".to_string())?;
+    String::from_utf8(pt).map_err(|_| "ws bus utf8 error".to_string())
+}
+
 pub struct RuntimeState {
     pub app: AppProgram,
     pub db: Database,
@@ -67,6 +125,8 @@ pub struct RuntimeState {
     pub uploads_dir: Option<PathBuf>,
     pub config: RuntimeConfig,
     pub ws_hubs: Mutex<HashMap<String, broadcast::Sender<String>>>,
+    pub node_id: String,
+    pub ws_bus_key: Zeroizing<[u8; 32]>,
 }
 
 impl RuntimeState {
@@ -78,6 +138,24 @@ impl RuntimeState {
                 tx
             })
             .clone()
+    }
+
+    pub fn publish_ws_bus(&self, path: &str, msg: &str) {
+        if self.db.pg_dsn().is_none() {
+            return;
+        }
+        let env = serde_json::json!({
+            "n": self.node_id,
+            "p": path,
+            "m": msg,
+        })
+        .to_string();
+        let Ok(enc) = encrypt_ws_bus_msg(&self.ws_bus_key, &env) else {
+            return;
+        };
+        if enc.len() <= 7900 {
+            let _ = self.db.pg_notify(WS_BUS_CHANNEL, &enc);
+        }
     }
 }
 
@@ -1068,9 +1146,13 @@ struct ExecCtx<'a> {
     clear_site_data: bool,
     fn_return: Option<Value>,
     call_depth: usize,
+    tx_db: Option<Database>,
 }
 
 impl<'a> ExecCtx<'a> {
+    fn active_db(&self) -> &Database {
+        self.tx_db.as_ref().unwrap_or(&self.state.db)
+    }
     fn eval_expr(&self, expr: &Expr) -> Result<Value, String> {
         match expr {
             Expr::HexStr(s) => Ok(Value::String(s.clone())),
@@ -1198,26 +1280,26 @@ impl<'a> ExecCtx<'a> {
                     }
                     0x44 => {
                         let email = val_to_string(&self.eval_expr(req(0)?)?);
-                        let tok = self.state.db.create_reset_token(&email, 900)?;
+                        let tok = self.active_db().create_reset_token(&email, 900)?;
                         Ok(Value::String(tok))
                     }
                     0x45 => {
                         let tok = val_to_string(&self.eval_expr(req(0)?)?);
-                        let email = self.state.db.consume_reset_token(&tok)?.unwrap_or_default();
+                        let email = self.active_db().consume_reset_token(&tok)?.unwrap_or_default();
                         Ok(Value::String(email))
                     }
                     0x47 => {
                         let target = val_to_string(&self.eval_expr(req(0)?)?);
                         let code = crate::db::Database::generate_otp_code();
                         let mac = self.state.auth.otp_mac(&target, &code);
-                        let code = self.state.db.create_otp_keyed(&target, 300, &mac, code)?;
+                        let code = self.active_db().create_otp_keyed(&target, 300, &mac, code)?;
                         Ok(Value::String(code))
                     }
                     0x48 => {
                         let target = val_to_string(&self.eval_expr(req(0)?)?);
                         let code = val_to_string(&self.eval_expr(req(1)?)?);
                         let mac = self.state.auth.otp_mac(&target, &code);
-                        let ok = self.state.db.verify_otp_hash(&target, &mac)?;
+                        let ok = self.active_db().verify_otp_hash(&target, &mac)?;
                         Ok(Value::from(if ok { 1 } else { 0 }))
                     }
                     0x49 => {
@@ -1787,6 +1869,7 @@ impl<'a> ExecCtx<'a> {
                     clear_site_data: false,
                     fn_return: None,
                     call_depth: self.call_depth + 1,
+                    tx_db: self.tx_db.clone(),
                 };
                 sub.exec_stmts(&fdef.body)?;
                 self.html_body.push_str(&sub.html_body);
@@ -1887,25 +1970,25 @@ impl<'a> ExecCtx<'a> {
                 } else {
                     &self.session_user
                 };
-                self.state.db.log_audit(actor, &act, &det);
+                self.active_db().log_audit(actor, &act, &det);
             }
             Stmt::DbInsert { table, fields } => {
                 let mut map = Map::new();
                 for (k, v_expr) in fields {
                     map.insert(k.clone(), self.eval_expr(v_expr)?);
                 }
-                self.state.db.insert(table, map)?;
+                self.active_db().insert(table, map)?;
             }
             Stmt::DbSelect { reg, table, filter } => {
                 let fv = self.eval_expr(filter)?;
                 let fmap = fv.as_object().cloned().unwrap_or_default();
-                let rows = self.state.db.select(table, &fmap)?;
+                let rows = self.active_db().select(table, &fmap)?;
                 self.regs.insert(*reg, Value::Array(rows));
             }
             Stmt::DbCount { reg, table, filter } => {
                 let fv = self.eval_expr(filter)?;
                 let fmap = fv.as_object().cloned().unwrap_or_default();
-                let cnt = self.state.db.count(table, &fmap)?;
+                let cnt = self.active_db().count(table, &fmap)?;
                 self.regs.insert(*reg, Value::from(cnt));
             }
             Stmt::DbUpdate {
@@ -1915,11 +1998,34 @@ impl<'a> ExecCtx<'a> {
             } => {
                 let fv = self.eval_expr(filter)?.as_object().cloned().unwrap_or_default();
                 let uv = self.eval_expr(updates)?.as_object().cloned().unwrap_or_default();
-                self.state.db.update(table, &fv, &uv)?;
+                self.active_db().update(table, &fv, &uv)?;
             }
             Stmt::DbDelete { table, filter } => {
                 let fv = self.eval_expr(filter)?.as_object().cloned().unwrap_or_default();
-                self.state.db.delete(table, &fv)?;
+                self.active_db().delete(table, &fv)?;
+            }
+            Stmt::DbTx(body) => {
+                if self.tx_db.is_some() {
+                    self.exec_stmts(body)?;
+                } else {
+                    let (tx_db, guard) = self.state.db.begin_tx()?;
+                    self.tx_db = Some(tx_db);
+                    let exec_res = self.exec_stmts(body);
+                    self.tx_db = None;
+                    let failed_status = self.status_override.as_ref().is_some_and(|(code, _)| *code >= 400);
+                    match exec_res {
+                        Ok(()) if !failed_status => {
+                            guard.commit()?;
+                        }
+                        Ok(()) => {
+                            drop(guard);
+                        }
+                        Err(e) => {
+                            drop(guard);
+                            return Err(e);
+                        }
+                    }
+                }
             }
             Stmt::ExtBridge {
                 reg,
@@ -2407,6 +2513,7 @@ fn stmts_use_session(stmts: &[Stmt], fns: &[crate::ir::UserFn], depth: usize) ->
             Stmt::DbUpdate { filter, updates, .. } => {
                 expr_uses_session(filter) || expr_uses_session(updates)
             }
+            Stmt::DbTx(body) => stmts_use_session(body, fns, depth + 1),
             Stmt::ExtBridge { payload, .. } => expr_uses_session(payload),
             Stmt::HttpFetch { url, headers, body, .. } => {
                 expr_uses_session(url) || expr_uses_session(headers) || expr_uses_session(body)
@@ -2567,6 +2674,7 @@ async fn handle_ws_socket(
                                 clear_site_data: false,
                                 fn_return: None,
                                 call_depth: 0,
+        tx_db: None,
                             };
                             if let Err(e) = ctx.exec_stmts(&rt.body) {
                                 eprintln!("[WS ERROR] {}: {}", rt.path, e);
@@ -2577,7 +2685,14 @@ async fn handle_ws_socket(
                         if let Ok((replies, json_opt)) = res {
                             for (bcast, m) in replies {
                                 if bcast {
-                                    let _ = hub.send(m);
+                                    let _ = hub.send(m.clone());
+                                    if state.db.pg_dsn().is_some() {
+                                        let st_pub = Arc::clone(&state);
+                                        let path_pub = route.path.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            st_pub.publish_ws_bus(&path_pub, &m);
+                                        });
+                                    }
                                 } else {
                                     let _ = socket.send(WsMsg::Text(m)).await;
                                 }
@@ -3006,6 +3121,7 @@ async fn handle_axum_request(
             clear_site_data: false,
             fn_return: None,
             call_depth: 0,
+        tx_db: None,
         };
         if let Err(e) = ctx.exec_stmts(&route.body) {
             for p in &saved_upload_paths {
@@ -3530,6 +3646,7 @@ pub fn serve(state: RuntimeState, addr: &str) -> Result<(), String> {
                                     clear_site_data: false,
                                     fn_return: None,
                                     call_depth: 0,
+        tx_db: None,
                                 };
                                 if let Err(e) = ctx.exec_stmts(&bd) {
                                     eprintln!("[CRON {} ERROR] {}", idx, e);
@@ -3540,6 +3657,29 @@ pub fn serve(state: RuntimeState, addr: &str) -> Result<(), String> {
                     }
                 }
             });
+        }
+
+        if let Some(dsn) = shared.db.pg_dsn().map(|s| s.to_string()) {
+            let st_bus = Arc::clone(&shared);
+            Database::spawn_pg_listener(dsn, WS_BUS_CHANNEL.to_string(), move |payload| {
+                let Ok(plain) = decrypt_ws_bus_msg(&st_bus.ws_bus_key, &payload) else {
+                    return;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&plain) else {
+                    return;
+                };
+                let (Some(origin), Some(path), Some(msg)) = (
+                    val.get("n").and_then(|v| v.as_str()),
+                    val.get("p").and_then(|v| v.as_str()),
+                    val.get("m").and_then(|v| v.as_str()),
+                ) else {
+                    return;
+                };
+                if origin != st_bus.node_id {
+                    let _ = st_bus.ws_hub(path).send(msg.to_string());
+                }
+            });
+            println!("[OK] Encrypted multi-node WebSocket bus active (PostgreSQL LISTEN/NOTIFY)");
         }
 
         let app = build_router(Arc::clone(&shared), shutdown_rx);
@@ -3599,6 +3739,8 @@ pub fn dry_run_test(app: AppProgram) -> Result<Vec<(String, String, u16)>, Strin
         uploads_dir: None,
         config: RuntimeConfig::default(),
         ws_hubs: Mutex::new(HashMap::new()),
+            node_id: generate_node_id(),
+            ws_bus_key: Zeroizing::new([0x42u8; 32]),
     };
     let mut results = Vec::new();
     for route in &state.app.routes {
@@ -3642,6 +3784,7 @@ pub fn dry_run_test(app: AppProgram) -> Result<Vec<(String, String, u16)>, Strin
             clear_site_data: false,
             fn_return: None,
             call_depth: 0,
+        tx_db: None,
         };
         ctx.exec_stmts(&route.body)
             .map_err(|e| format!("GET {} failed: {}", route.path, e))?;
@@ -3776,6 +3919,8 @@ mod tests {
             uploads_dir: None,
             config: RuntimeConfig::default(),
             ws_hubs: Mutex::new(HashMap::new()),
+            node_id: generate_node_id(),
+            ws_bus_key: Zeroizing::new([0x42u8; 32]),
         };
 
         let sid = state.auth.issue_session("u1", "user", 3600);
@@ -3811,6 +3956,7 @@ mod tests {
             clear_site_data: false,
             fn_return: None,
             call_depth: 0,
+        tx_db: None,
         };
         ctx.exec_stmt(&Stmt::ClearSession).unwrap();
         assert!(state.auth.verify_session(&sid).is_none());
@@ -3838,6 +3984,7 @@ mod tests {
             extra_method: None,
             path: "/llms.txt".into(),
             body: vec![],
+            source_module: None,
         }];
         assert!(match_route(&routes, "HEAD", "/llms.txt").is_some());
     }
@@ -3860,6 +4007,8 @@ mod tests {
             assets_dir: None,
             uploads_dir: None,
             ws_hubs: Mutex::new(HashMap::new()),
+            node_id: generate_node_id(),
+            ws_bus_key: Zeroizing::new([0x42u8; 32]),
             config: RuntimeConfig {
                 rate_get: 0,
                 rate_post: 0,
@@ -3907,6 +4056,7 @@ mod tests {
                 clear_site_data: false,
                 fn_return: None,
                 call_depth: 0,
+        tx_db: None,
             };
             ctx.exec_stmts(&state.app.routes[0].body).unwrap();
             ctx.json_resp.unwrap().as_i64().unwrap()
@@ -3996,6 +4146,8 @@ mod tests {
             assets_dir: None,
             uploads_dir: None,
             ws_hubs: Mutex::new(HashMap::new()),
+            node_id: generate_node_id(),
+            ws_bus_key: Zeroizing::new([0x42u8; 32]),
             config: RuntimeConfig {
                 rate_get: 20,
                 rate_post: 10,
@@ -4139,5 +4291,16 @@ mod tests {
             }
             assert!(got_429, "expected 429 Too Many Requests after rate limit");
         });
+    }
+
+    #[test]
+    fn test_ws_bus_xchacha20_roundtrip_and_wrong_key_reject() {
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let enc = encrypt_ws_bus_msg(&k1, r#"{"n":"node1","p":"/chat","m":"hello"}"#).unwrap();
+        assert!(enc.starts_with("◈WS1:"));
+        let dec = decrypt_ws_bus_msg(&k1, &enc).unwrap();
+        assert!(dec.contains("hello"));
+        assert!(decrypt_ws_bus_msg(&k2, &enc).is_err());
     }
 }

@@ -14,3 +14,8 @@ When building or updating a website in **AILanm**:
 
 ## Human-Readable `.ail` Mode
 - You may also author human-auditable `.ail` source (run `ailanm spec --ail` for the complete syntax) — `ailanm check`, `ailanm test`, `ailanm compile`, and `ailanm seal --seal-pk` all auto-detect `.ail` and enforce compile-time trust zones (`[E201]`), anti-leak checks (`[E104]`), and Argon2id hashing (`[E305]`).
+
+## v0.3.0 Quick Reference
+- Split large `.ail` apps with `import "routes/admin.ail"`; restore folders with `ailanm unseal -i app.aiw --ail --out-dir ./src`.
+- Wrap multi-step DB writes in `tx { ... }` (`⌘58{...}` in `◈IR1`) for automatic rollback on error or `deny`.
+- `row_mac` is ON by default on `ailanm serve`; add `--encrypt-db` for full `XChaCha20-Poly1305` row encryption; migrate legacy DBs with `ailanm sign-db`.

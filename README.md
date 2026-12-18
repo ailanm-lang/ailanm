@@ -226,3 +226,10 @@ Dual-licensed under either of:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 
 at your option.
+
+## What's New in v0.3.0
+
+- **Zero-Trust DB Integrity & Encryption:** Default-ON keyed `BLAKE3` `row_mac` (blocks out-of-band DB tampering), optional `--encrypt-db` (`XChaCha20-Poly1305` full-row encryption), tamper-evident `_ailanm_audit` hash chain, and `ailanm sign-db` migration CLI.
+- **Multi-File `.ail` Modules:** Top-level `import "routes/admin.ail"` with compile-time traversal/symlink/cycle blocking (`[E004]`), plus `ailanm unseal --ail --out-dir ./src` folder recovery (and `ailanm seal --strip-paths`).
+- **Atomic `tx { ... }` (`⌘58`):** Parameterized ACID database transactions with automatic `ROLLBACK` on error or `HTTP >= 400`.
+- **Encrypted Multi-Node WebSockets:** Zero-Redis horizontal scaling over PostgreSQL `LISTEN/NOTIFY` with `XChaCha20-Poly1305` payloads.

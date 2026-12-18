@@ -110,3 +110,48 @@ ailanm seal -i app.ail --seal-pk ailanm_spk_... -o app.aiw
 # Owner-only offline decompilation back to readable .ail
 ailanm unseal -i app.aiw --ail
 ```
+
+## Multi-File Modules (`import`) & Folder Recovery (v0.3.0)
+
+Split large `.ail` apps across clean subdirectories using top-level `import`:
+
+```ail
+app "MySaaS"
+security { xss_escape: true, csrf: true }
+
+import "models/users.ail"
+import "routes/auth.ail"
+import "routes/admin.ail"
+```
+
+- **Compile-Time Safety (`[E004]`):** Blocks `..`, absolute paths, backslashes, symlink escapes outside the project directory, circular imports, depth > 16, and > 64 files.
+- **One-Command Recovery:** `ailanm seal -i app.ail -o app.aiw` preserves relative module paths *inside* the encrypted `.aiw` payload (use `--strip-paths` to omit them). Recover the exact folder tree anytime with:
+  ```bash
+  ailanm unseal -i app.aiw --ail --out-dir ./recovered_src
+  ```
+
+## Atomic Transactions (`tx { ... }`) (v0.3.0)
+
+Wrap multi-step database mutations in `tx { ... }` (`⌘58{...}` in `◈IR1`) for ACID atomicity with zero raw SQL:
+
+```ail
+zone admin -> POST "/admin/users/:id/update" {
+  let target_id = param.id
+  let new_role = body.role
+  tx {
+    db.update "users", { id: target_id }, { role: new_role }
+    audit "admin.role_change", concat(session.user, " -> ", target_id, ":", new_role)
+    session.revoke target_id
+  }
+  emit { ok: true }
+}
+```
+
+- Any runtime error or `deny` (`HTTP >= 400`) inside `tx { ... }` automatically triggers `ROLLBACK` on both SQLite (`BEGIN IMMEDIATE`) and PostgreSQL (`BEGIN`).
+
+## Zero-Trust Admin User Management Panel Pattern
+
+Combine `zone admin`, `vault`, `tx { ... }`, `session.revoke`, and `row_mac` / `--encrypt-db`:
+- **Route Isolation:** Every `/admin/*` route starts with `zone admin -> ...` (compile-time fail-closed `403 Forbidden` for non-admin sessions).
+- **DB Tamper Blocking:** Even with direct DB file access, nobody can promote themselves to `admin` without the Master Token / Seal SK because `row_mac` verification fails closed on read.
+- **Immediate Session Cut:** Password resets, role downgrades, and user deletions call `session.revoke target_id` inside `tx { ... }` so active cookies/WebSockets are invalidated immediately.

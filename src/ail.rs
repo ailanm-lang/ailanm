@@ -1,5 +1,69 @@
 use crate::ir::{self, AppProgram, CronJob, Expr, LogicalOp, Route, Stmt, UserFn};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+const MAX_IMPORT_DEPTH: usize = 16;
+const MAX_IMPORT_FILES: usize = 64;
+
+/// Strictly validates a relative `.ail` module path (blocks path traversal,
+/// absolute paths, backslashes, drive prefixes, null bytes, and non-`.ail` files).
+pub fn is_safe_rel_ail_path(p: &str) -> bool {
+    if p.is_empty() || p.len() > 256 || !p.ends_with(".ail") {
+        return false;
+    }
+    if p.starts_with('/') || p.contains('\\') || p.contains('\0') || p.contains(':') {
+        return false;
+    }
+    if p.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return false;
+    }
+    if !p
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in Path::new(p).components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+struct ImportCtx {
+    base_dir: Option<PathBuf>,
+    root_canon: Option<PathBuf>,
+    visited: HashSet<PathBuf>,
+    active_stack: Vec<PathBuf>,
+    depth: usize,
+}
+
+impl ImportCtx {
+    fn new(base_dir: Option<&Path>) -> Self {
+        let base = base_dir.map(|p| p.to_path_buf());
+        let root_canon = base.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
+        Self {
+            base_dir: base,
+            root_canon,
+            visited: HashSet::new(),
+            active_stack: Vec::new(),
+            depth: 0,
+        }
+    }
+}
+
+struct ProgramAccum {
+    app_name: String,
+    xss_escape: bool,
+    csrf: bool,
+    vault_pk: String,
+    routes: Vec<Route>,
+    crons: Vec<CronJob>,
+    fns: Vec<UserFn>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -307,6 +371,7 @@ struct Parser {
     pos: usize,
     vaults: HashMap<String, HashMap<String, VaultFieldKind>>,
     depth: usize,
+    current_module: Option<String>,
 }
 
 impl Parser {
@@ -316,6 +381,7 @@ impl Parser {
             pos: 0,
             vaults: HashMap::new(),
             depth: 0,
+            current_module: None,
         }
     }
 
@@ -413,15 +479,50 @@ impl Parser {
         }
     }
 
-    fn parse_program(&mut self) -> Result<AppProgram, String> {
-        let mut app_name = String::new();
-        let mut xss_escape = true;
-        let mut csrf = true;
-        let mut vault_pk = String::new();
-        let mut routes = Vec::new();
-        let mut crons = Vec::new();
-        let mut fns = Vec::new();
+    fn parse_program(&mut self, base_dir: Option<&Path>) -> Result<AppProgram, String> {
+        let mut accum = ProgramAccum {
+            app_name: String::new(),
+            xss_escape: true,
+            csrf: true,
+            vault_pk: String::new(),
+            routes: Vec::new(),
+            crons: Vec::new(),
+            fns: Vec::new(),
+        };
+        let mut import_ctx = ImportCtx::new(base_dir);
+        self.parse_module_items(&mut accum, &mut import_ctx)?;
 
+        if accum.app_name.is_empty() {
+            return Err(err_at(
+                "E001",
+                1,
+                "missing 'app \"Name\"' declaration at top of .ail file",
+            ));
+        }
+        if accum.routes.is_empty() {
+            return Err(err_at(
+                "E001",
+                1,
+                "at least one 'zone ... -> METHOD \"/path\"' route is required",
+            ));
+        }
+
+        Ok(AppProgram {
+            name: accum.app_name,
+            xss_escape: accum.xss_escape,
+            csrf: accum.csrf,
+            vault_pk: accum.vault_pk,
+            routes: accum.routes,
+            crons: accum.crons,
+            fns: accum.fns,
+        })
+    }
+
+    fn parse_module_items(
+        &mut self,
+        accum: &mut ProgramAccum,
+        import_ctx: &mut ImportCtx,
+    ) -> Result<(), String> {
         while *self.peek() != Tok::Eof {
             self.eat_optional_semi();
             if *self.peek() == Tok::Eof {
@@ -430,19 +531,108 @@ impl Parser {
             let ln = self.line();
             if self.eat_ident("app") {
                 let (name, _) = self.expect_str("app name")?;
-                app_name = name;
+                accum.app_name = name;
                 self.eat_optional_semi();
+            } else if self.eat_ident("import") {
+                let (rel_path, iln) = self.expect_str("import module path")?;
+                self.eat_optional_semi();
+                if !is_safe_rel_ail_path(&rel_path) {
+                    return Err(err_at(
+                        "E004",
+                        iln,
+                        format!(
+                            "unsafe import path '{}' (must be a clean relative .ail path without '..' or leading '/')",
+                            rel_path
+                        ),
+                    ));
+                }
+                let (Some(base_dir), Some(root_canon)) =
+                    (import_ctx.base_dir.clone(), import_ctx.root_canon.clone())
+                else {
+                    return Err(err_at(
+                        "E004",
+                        iln,
+                        format!(
+                            "cannot resolve import '{}' without a filesystem base directory",
+                            rel_path
+                        ),
+                    ));
+                };
+                if import_ctx.depth >= MAX_IMPORT_DEPTH {
+                    return Err(err_at(
+                        "E004",
+                        iln,
+                        format!("import depth limit ({}) exceeded at '{}'", MAX_IMPORT_DEPTH, rel_path),
+                    ));
+                }
+                if import_ctx.visited.len() >= MAX_IMPORT_FILES {
+                    return Err(err_at(
+                        "E004",
+                        iln,
+                        format!("import file limit ({}) exceeded at '{}'", MAX_IMPORT_FILES, rel_path),
+                    ));
+                }
+                let joined = base_dir.join(&rel_path);
+                let canon = std::fs::canonicalize(&joined).map_err(|e| {
+                    err_at(
+                        "E004",
+                        iln,
+                        format!("failed to resolve import '{}': {}", rel_path, e),
+                    )
+                })?;
+                if !canon.starts_with(&root_canon) {
+                    return Err(err_at(
+                        "E004",
+                        iln,
+                        format!(
+                            "import '{}' escapes project root via symlink (blocked)",
+                            rel_path
+                        ),
+                    ));
+                }
+                if import_ctx.active_stack.contains(&canon) {
+                    return Err(err_at(
+                        "E004",
+                        iln,
+                        format!("circular import detected for '{}'", rel_path),
+                    ));
+                }
+                if import_ctx.visited.contains(&canon) {
+                    continue;
+                }
+                import_ctx.visited.insert(canon.clone());
+                import_ctx.active_stack.push(canon.clone());
+                import_ctx.depth += 1;
+
+                let child_src = std::fs::read_to_string(&canon).map_err(|e| {
+                    err_at(
+                        "E004",
+                        iln,
+                        format!("failed to read imported file '{}': {}", rel_path, e),
+                    )
+                })?;
+                let child_tokens = tokenize(&child_src)
+                    .map_err(|e| format!("in imported module '{}': {}", rel_path, e))?;
+                let mut child = Parser::new(child_tokens);
+                child.vaults = self.vaults.clone();
+                child.current_module = Some(rel_path.clone());
+                let res = child.parse_module_items(accum, import_ctx);
+
+                import_ctx.depth -= 1;
+                import_ctx.active_stack.pop();
+                res.map_err(|e| format!("in imported module '{}': {}", rel_path, e))?;
+                self.vaults = child.vaults;
             } else if self.eat_ident("security") {
                 self.expect(Tok::LBrace, "'{'")?;
                 while *self.peek() != Tok::RBrace && *self.peek() != Tok::Eof {
                     let (key, kln) = self.expect_ident("security option")?;
                     self.expect(Tok::Colon, "':'")?;
                     match key.as_str() {
-                        "xss_escape" => xss_escape = self.parse_bool_lit()?,
-                        "csrf" => csrf = self.parse_bool_lit()?,
+                        "xss_escape" => accum.xss_escape = self.parse_bool_lit()?,
+                        "csrf" => accum.csrf = self.parse_bool_lit()?,
                         "vault_pk" => {
                             let (pk, _) = self.expect_str("vault public key")?;
-                            vault_pk = pk;
+                            accum.vault_pk = pk;
                         }
                         other => {
                             return Err(err_at(
@@ -460,11 +650,11 @@ impl Parser {
             } else if self.eat_ident("vault") {
                 self.parse_vault_decl()?;
             } else if self.eat_ident("fn") {
-                fns.push(self.parse_fn_decl()?);
+                accum.fns.push(self.parse_fn_decl()?);
             } else if self.eat_ident("cron") {
-                crons.push(self.parse_cron_decl()?);
+                accum.crons.push(self.parse_cron_decl()?);
             } else if self.eat_ident("zone") {
-                routes.push(self.parse_zone_route()?);
+                accum.routes.push(self.parse_zone_route()?);
             } else if matches!(
                 self.peek(),
                 Tok::Ident(s) if matches!(s.as_str(), "route" | "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "WS")
@@ -482,31 +672,7 @@ impl Parser {
                 ));
             }
         }
-
-        if app_name.is_empty() {
-            return Err(err_at(
-                "E001",
-                1,
-                "missing 'app \"Name\"' declaration at top of .ail file",
-            ));
-        }
-        if routes.is_empty() {
-            return Err(err_at(
-                "E001",
-                1,
-                "at least one 'zone ... -> METHOD \"/path\"' route is required",
-            ));
-        }
-
-        Ok(AppProgram {
-            name: app_name,
-            xss_escape,
-            csrf,
-            vault_pk,
-            routes,
-            crons,
-            fns,
-        })
+        Ok(())
     }
 
     fn parse_bool_lit(&mut self) -> Result<bool, String> {
@@ -613,7 +779,7 @@ impl Parser {
         }
         self.expect(Tok::RParen, "')'")?;
         let body = self.parse_block(&mut scope)?;
-        Ok(UserFn { name, body })
+        Ok(UserFn { name, body, source_module: self.current_module.clone() })
     }
 
     fn parse_cron_decl(&mut self) -> Result<CronJob, String> {
@@ -626,6 +792,7 @@ impl Parser {
         Ok(CronJob {
             interval_secs: secs as u64,
             body,
+            source_module: self.current_module.clone(),
         })
     }
 
@@ -725,6 +892,7 @@ impl Parser {
             extra_method,
             path,
             body,
+            source_module: self.current_module.clone(),
         })
     }
 
@@ -834,6 +1002,10 @@ impl Parser {
 
     fn parse_single_stmt(&mut self, scope: &mut Scope) -> Result<Stmt, String> {
         let ln = self.line();
+        if self.eat_ident("tx") {
+            let body = self.parse_block(scope)?;
+            return Ok(Stmt::DbTx(body));
+        }
         if self.eat_ident("let") {
             let (var_name, vln) = self.expect_ident("variable name")?;
             let mut declared_taint: Option<VarTaint> = None;
@@ -1881,25 +2053,43 @@ fn wrap_vault_seal(e: Expr) -> Expr {
 }
 
 /// Parse human-readable `.ail` source code into a validated `AppProgram`.
+#[allow(dead_code)]
 pub fn parse_ail(input: &str) -> Result<AppProgram, String> {
+    parse_ail_with_base(input, None)
+}
+
+/// Parse human-readable `.ail` source code, resolving `import "..."` modules relative to `base_dir`.
+pub fn parse_ail_with_base(input: &str, base_dir: Option<&Path>) -> Result<AppProgram, String> {
     let tokens = tokenize(input)?;
     let mut parser = Parser::new(tokens);
-    parser.parse_program()
+    parser.parse_program(base_dir)
 }
 
 /// Auto-detect `◈IR1` vs `.ail` source and parse into `AppProgram`.
+#[allow(dead_code)]
 pub fn parse_source(input: &str) -> Result<AppProgram, String> {
+    parse_source_with_base(input, None)
+}
+
+/// Auto-detect `◈IR1` vs `.ail` source and parse into `AppProgram`, resolving `.ail` imports from `base_dir`.
+pub fn parse_source_with_base(input: &str, base_dir: Option<&Path>) -> Result<AppProgram, String> {
     let trimmed = input.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with("◈IR1") {
         ir::parse_ir1(trimmed).map_err(|e| e.to_string())
     } else {
-        parse_ail(input)
+        parse_ail_with_base(input, base_dir)
     }
 }
 
 /// Compile `.ail` (or `◈IR1`) source into canonical `◈IR1`.
+#[allow(dead_code)]
 pub fn compile_to_ir1(input: &str) -> Result<String, String> {
-    let app = parse_source(input)?;
+    compile_to_ir1_with_base(input, None)
+}
+
+/// Compile `.ail` (or `◈IR1`) source into canonical `◈IR1`, resolving `.ail` imports from `base_dir`.
+pub fn compile_to_ir1_with_base(input: &str, base_dir: Option<&Path>) -> Result<String, String> {
+    let app = parse_source_with_base(input, base_dir)?;
     ir::program_to_ir1(&app).map_err(|e| e.to_string())
 }
 
@@ -2114,6 +2304,9 @@ fn fmt_stmts_ail(stmts: &[Stmt], indent: usize) -> String {
             Stmt::DbDelete { table, filter } => {
                 lines.push(format!("{}db.delete {}, {}", pad, esc_str(table), fmt_expr_ail(filter)));
             }
+            Stmt::DbTx(body) => {
+                lines.push(format!("{}tx {{\n{}{}}}", pad, fmt_stmts_ail(body, indent + 1), pad));
+            }
             Stmt::ExtBridge { reg, bridge, payload } => {
                 lines.push(format!("{}let v{} = bridge.call({}, {})", pad, reg, esc_str(bridge), fmt_expr_ail(payload)));
             }
@@ -2277,6 +2470,9 @@ fn collect_stmts_unassigned_regs(
             Stmt::DbDelete { filter, .. } => {
                 collect_expr_unassigned_regs(filter, assigned, max_param);
             }
+            Stmt::DbTx(body) => {
+                collect_stmts_unassigned_regs(body, assigned, max_param);
+            }
             Stmt::ExtBridge { reg, payload, .. } => {
                 collect_expr_unassigned_regs(payload, assigned, max_param);
                 assigned.insert(*reg);
@@ -2412,6 +2608,132 @@ pub fn program_to_ail(app: &AppProgram) -> String {
     out
 }
 
+fn format_fn_ail(f: &UserFn) -> String {
+    let params = infer_fn_param_list(&f.body);
+    format!("\nfn {}({}) {{\n{}}}\n", f.name, params, fmt_stmts_ail(&f.body, 1))
+}
+
+fn format_cron_ail(c: &CronJob) -> String {
+    format!("\ncron {} {{\n{}}}\n", c.interval_secs, fmt_stmts_ail(&c.body, 1))
+}
+
+fn format_route_ail(r: &Route) -> String {
+    let meth = match r.extra_method.as_deref() {
+        Some(m) => m,
+        None if r.is_post => "POST",
+        None => "GET",
+    };
+    let (zone_label, inner_body) = extract_canonical_zone(&r.body);
+    format!(
+        "\nzone {} -> {} {} {{\n{}}}\n",
+        zone_label,
+        meth,
+        esc_str(&r.path),
+        fmt_stmts_ail(inner_body, 1)
+    )
+}
+
+/// Decompile an `AppProgram` into its original multi-file `.ail` layout
+/// (`app.ail` + any `source_module` files preserved inside encrypted `.aiw`).
+pub fn program_to_ail_files(app: &AppProgram) -> BTreeMap<String, String> {
+    let mut modules: BTreeSet<String> = BTreeSet::new();
+    for f in &app.fns {
+        if let Some(m) = f.source_module.as_deref().filter(|m| is_safe_rel_ail_path(m)) {
+            modules.insert(m.to_string());
+        }
+    }
+    for c in &app.crons {
+        if let Some(m) = c.source_module.as_deref().filter(|m| is_safe_rel_ail_path(m)) {
+            modules.insert(m.to_string());
+        }
+    }
+    for r in &app.routes {
+        if let Some(m) = r.source_module.as_deref().filter(|m| is_safe_rel_ail_path(m)) {
+            modules.insert(m.to_string());
+        }
+    }
+
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+
+    let mut root = String::new();
+    root.push_str(&format!("app {}\n\n", esc_str(&app.name)));
+    root.push_str("security {\n");
+    root.push_str(&format!("  xss_escape: {}\n", app.xss_escape));
+    root.push_str(&format!("  csrf: {}\n", app.csrf));
+    if !app.vault_pk.is_empty() {
+        root.push_str(&format!("  vault_pk: {}\n", esc_str(&app.vault_pk)));
+    }
+    root.push_str("}\n");
+    if !modules.is_empty() {
+        root.push('\n');
+        for m in &modules {
+            root.push_str(&format!("import {}\n", esc_str(m)));
+        }
+    }
+    for f in app.fns.iter().filter(|x| x.source_module.is_none()) {
+        root.push_str(&format_fn_ail(f));
+    }
+    for c in app.crons.iter().filter(|x| x.source_module.is_none()) {
+        root.push_str(&format_cron_ail(c));
+    }
+    for r in app.routes.iter().filter(|x| x.source_module.is_none()) {
+        root.push_str(&format_route_ail(r));
+    }
+    files.insert("app.ail".to_string(), root);
+
+    for m in modules {
+        let mut buf = format!("// AILanm module: {}\n", m);
+        for f in app.fns.iter().filter(|x| x.source_module.as_deref() == Some(m.as_str())) {
+            buf.push_str(&format_fn_ail(f));
+        }
+        for c in app.crons.iter().filter(|x| x.source_module.as_deref() == Some(m.as_str())) {
+            buf.push_str(&format_cron_ail(c));
+        }
+        for r in app.routes.iter().filter(|x| x.source_module.as_deref() == Some(m.as_str())) {
+            buf.push_str(&format_route_ail(r));
+        }
+        files.insert(m, buf);
+    }
+
+    files
+}
+
+/// Safely write decompiled `.ail` files into `out_dir`, blocking any path traversal or symlink escape.
+pub fn write_ail_files_safe(
+    out_dir: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create output directory {}: {}", out_dir.display(), e))?;
+    let out_canon = std::fs::canonicalize(out_dir)
+        .map_err(|e| format!("failed to canonicalize {}: {}", out_dir.display(), e))?;
+    let mut written = Vec::with_capacity(files.len());
+    for (rel, content) in files {
+        if !is_safe_rel_ail_path(rel) {
+            return Err(format!("refusing to write unsafe module path '{}'", rel));
+        }
+        let dest = out_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create parent directory {}: {}", parent.display(), e)
+            })?;
+            let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
+                format!("failed to canonicalize {}: {}", parent.display(), e)
+            })?;
+            if !parent_canon.starts_with(&out_canon) {
+                return Err(format!(
+                    "refusing to write '{}' outside output directory (symlink escape blocked)",
+                    rel
+                ));
+            }
+        }
+        std::fs::write(&dest, content)
+            .map_err(|e| format!("failed to write {}: {}", dest.display(), e))?;
+        written.push(dest);
+    }
+    Ok(written)
+}
+
 pub fn print_ail_spec() -> &'static str {
     r#"=== AILanm (.ail) Human-Readable Zero-Trust Language Specification ===
 Pipeline:  app.ail (Human + AI auditable) -> ailanm compile -> ◈IR1 -> ailanm seal -> app.aiw (◈AIW2)
@@ -2420,6 +2742,7 @@ All CLI commands (`check`, `test`, `seal`, `compile`) auto-detect `.ail` and `�
 
 1. Top-Level Declarations:
   app "MyApp"                                     Required application name
+  import "routes/admin.ail"                       Safe relative module import (cycle/traversal blocked)
   security { xss_escape: true, csrf: true, vault_pk: "ailanm_pk_..." }
   vault <table> {                                 Zero-trust table schema (compile-time enforced)
     name: sealed                                  Auto-wraps with ◈VAULT1 (X25519 offline-only)
@@ -2591,5 +2914,79 @@ zone admin -> GET "/admin" {
 
         let prog2 = parse_ail(&decompiled).expect("re-parse decompiled .ail");
         assert_eq!(prog1, prog2);
+    }
+
+    #[test]
+    fn test_ail_tx_roundtrip() {
+        let src = r#"
+app "TxApp"
+security { xss_escape: true, csrf: true }
+
+zone member -> POST "/transfer" {
+  tx {
+    db.update "accounts", { id: "a1" }, { bal: 90 }
+    db.update "accounts", { id: "a2" }, { bal: 110 }
+  }
+  emit { ok: true }
+}
+"#;
+        let prog1 = parse_ail(src).expect("parse tx");
+        let ir = ir::program_to_ir1(&prog1).expect("to ir1");
+        assert!(ir.contains("⌘58{"), "expected ⌘58 in IR1: {}", ir);
+        let decompiled = program_to_ail(&prog1);
+        assert!(decompiled.contains("tx {"), "expected tx block in .ail: {}", decompiled);
+        let prog2 = parse_ail(&decompiled).expect("re-parse tx");
+        assert_eq!(prog1, prog2);
+    }
+
+    #[test]
+    fn test_ail_multifile_import_recovery_and_traversal_block() {
+        assert!(!is_safe_rel_ail_path("../secret.ail"));
+        assert!(!is_safe_rel_ail_path("/etc/passwd.ail"));
+        assert!(!is_safe_rel_ail_path("routes\\admin.ail"));
+        assert!(!is_safe_rel_ail_path("routes/admin.txt"));
+        assert!(is_safe_rel_ail_path("routes/admin.ail"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ailanm_import_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let routes_dir = tmp.join("routes");
+        std::fs::create_dir_all(&routes_dir).unwrap();
+        std::fs::write(
+            routes_dir.join("admin.ail"),
+            r#"zone admin -> GET "/admin/users" { emit { ok: true } }"#,
+        )
+        .unwrap();
+        let root_src = r#"
+app "MultiFile"
+security { xss_escape: true, csrf: true }
+import "routes/admin.ail"
+zone public -> GET "/" { emit { ok: true } }
+"#;
+        std::fs::write(tmp.join("app.ail"), root_src).unwrap();
+
+        let prog = parse_ail_with_base(root_src, Some(&tmp)).expect("multi-file parse");
+        assert_eq!(prog.routes.len(), 2);
+        let files = program_to_ail_files(&prog);
+        assert!(files.contains_key("app.ail"));
+        assert!(files.contains_key("routes/admin.ail"));
+        assert!(files["app.ail"].contains(r#"import "routes/admin.ail""#));
+
+        let out_dir = tmp.join("recovered");
+        write_ail_files_safe(&out_dir, &files).expect("safe write");
+        assert!(out_dir.join("app.ail").exists());
+        assert!(out_dir.join("routes/admin.ail").exists());
+
+        // Path traversal must fail with E004
+        let bad = r#"app "Bad" import "../outside.ail" zone public -> GET "/" { emit { ok: true } }"#;
+        let err = parse_ail_with_base(bad, Some(&tmp)).unwrap_err();
+        assert!(err.contains("E004"), "expected E004, got: {}", err);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

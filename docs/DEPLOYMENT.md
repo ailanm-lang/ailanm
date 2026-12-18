@@ -117,3 +117,26 @@ ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 | `AILANM_BRIDGE_MAX_CONCURRENT` | `16` | `1..=128` global concurrent `⌘70` bridge executions |
 | Pre-compressed `/assets/` | Auto | Place `.br` or `.gz` sidecars next to `/assets/` files (e.g., `styles.v59.css.br`); served with `Content-Encoding` + `Vary: Accept-Encoding` (never applied to `/uploads/` or dynamic HTML to prevent BREACH) |
 | Immutable `/assets/` caching | Auto | Versioned (`app.v20.js`) and 8+ hex content-hashed (`main.a1b2c3d4.js`) assets automatically emit `Cache-Control: public, max-age=31536000, immutable` |
+
+## Zero-Trust Database Integrity & Full-Row Encryption (v0.3.0)
+
+Starting in `v0.3.0`, `ailanm serve` automatically enables **keyed BLAKE3 `row_mac`** on `_ailanm_records` and **keyed `chain_mac`** on `_ailanm_audit` (derived from your persistent wrapped `session_key_v1`):
+
+- **Default (Zero Config):** Every DB row is authenticated with a 256-bit keyed `BLAKE3` MAC (`table || id || canonical_json`). Any out-of-band SQLite/PostgreSQL edit (e.g., `UPDATE _ailanm_records SET data=...` to change `role`, `plan`, or `price`) is rejected fail-closed on read.
+- **Full-Row Encryption (`--encrypt-db`):** Encrypts every row's JSON payload at rest with `XChaCha20-Poly1305` (`◈ENC1:` with `table || id` AAD). Without your Master Token / Seal SK, raw DB dumps contain zero readable data.
+  ```bash
+  ailanm serve app.aiw --db data.db --encrypt-db --daemon
+  ```
+- **Migrating Existing v0.2.0 Databases (`ailanm sign-db`):**
+  ```bash
+  # Sign existing rows with row_mac + chain _ailanm_audit
+  ailanm sign-db --db data.db
+
+  # Or sign AND encrypt all existing rows in-place with XChaCha20-Poly1305
+  ailanm sign-db --db data.db --encrypt-db
+  ```
+  (For staged rollouts before migrating, `--allow-unsigned-db` temporarily accepts legacy unsigned rows.)
+
+## Multi-Node Encrypted WebSockets (Zero Redis)
+
+When running multiple `ailanm serve` instances against the same PostgreSQL database (`--pg`), `ws.broadcast` automatically publishes `XChaCha20-Poly1305`-encrypted (`◈WS1:`) frames over PostgreSQL `LISTEN/NOTIFY` (`ailanm_ws_v1`) with origin `node_id` deduplication. No Redis or external message broker is required.
