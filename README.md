@@ -103,7 +103,7 @@ irm https://raw.githubusercontent.com/ailanm-lang/ailanm/main/install.ps1 | iex
 cargo install --git https://github.com/ailanm-lang/ailanm --locked
 ```
 
-> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.1.7` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
+> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.1.8` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
 
 </details>
 
@@ -177,8 +177,8 @@ AILanm works out of the box on any server — the level of active-RAM protection
 
 - **Full-Stack Web & APIs:** `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, user-defined functions (`⌘18`), `If/Else`, `ForEach`, `WhileLoop`, Int + Float math, JSON parsing/serialization, and SEO/GEO `<head>` injection (`⌘2M` + `⌘94`).
 - **Realtime & Background Jobs:** Room-isolated WebSockets (`⌘15` with `64 KB` cap, `60 msgs / 10s` limit, `60s` idle ping), Server-Sent Events (`⌘91`), and periodic Cron jobs (`⌘19`).
-- **Storage & Media:** SQLite WAL (`BEGIN IMMEDIATE` transactions) or PostgreSQL (`JSONB` + GIN index, `rustls` TLS + 16-conn `PgPool`), static `/assets/` & `/uploads/` with `ETag` (`304`) and `206 Range` streaming, and secure downloads (`⌘29`).
-- **Auth, Comms & Bridges:** Argon2id passwords, `subtle` constant-time checks, session-bound CSRF, keyed BLAKE3 6-digit OTP (`⌘47`/`⌘48`), HMAC-SHA256 webhook verification (`⌘49`), outbound HTTPS (`⌘71` with DNS-pinned SSRF protection), native TLS SMTP (`⌘72`), and sandboxed Python/Node/Go bridges (`⌘70`).
+- **Storage & Media:** SQLite WAL (`BEGIN IMMEDIATE` writes + concurrent read-only pool, default 8) or PostgreSQL (`JSONB` + GIN index, `rustls` TLS + configurable `PgPool`, default 32), static `/assets/` with pre-compressed `.br`/`.gz` sidecars, `immutable` caching for versioned/hashed assets, `ETag` (`304`), `206 Range` streaming, and sandboxed `/uploads/` + secure downloads (`⌘29`).
+- **Auth, Comms & Bridges:** Argon2id passwords, `subtle` constant-time checks, 16-shard IP rate limiter, session-bound CSRF, keyed BLAKE3 6-digit OTP (`⌘47`/`⌘48`), HMAC-SHA256 webhook verification (`⌘49`), outbound HTTPS (`⌘71` with DNS-pinned SSRF protection), native TLS SMTP (`⌘72`), and concurrency-gated one-shot or persistent NDJSON worker-pool bridges (`⌘70`).
 
 ---
 

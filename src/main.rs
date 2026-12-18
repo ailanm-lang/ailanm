@@ -167,32 +167,32 @@ enum Commands {
         token_env: Option<String>,
     },
     /// Unseal a .aiw file into RAM (zeroizing the Master Token immediately) and start the web server
-    #[command(after_help = "Examples:\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --db data.db --daemon\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --db data.db")]
+    #[command(after_help = "Tuning Environment Variables:\n  AILANM_SQLITE_READ_POOL_MAX   Concurrent SQLite WAL reader pool size (default: 8, range: 1..=64)\n  AILANM_PG_POOL_MAX            PostgreSQL PgPool max connections (default: 32, range: 4..=256)\n  AILANM_BRIDGE_MAX_CONCURRENT  Max concurrent ⌘70 bridge executions (default: 16, range: 1..=128)\n\nExamples:\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --db data.db --daemon\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --pg \"postgres://user:pass@host:5432/db?sslmode=require\" --trust-proxy")]
     Serve {
         /// Sealed .aiw application file
         input: PathBuf,
         /// Bind address (e.g. 127.0.0.1:8080 or 0.0.0.0:8080)
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
-        /// SQLite database file path
+        /// SQLite WAL database file path (with concurrent read pool; tune via AILANM_SQLITE_READ_POOL_MAX)
         #[arg(long, default_value = "ailanm_data.db")]
         db: PathBuf,
-        /// Optional PostgreSQL connection string (overrides --db for multi-node corporate scaling)
+        /// Optional PostgreSQL DSN (overrides --db; bounded PgPool tuned via AILANM_PG_POOL_MAX, default 32)
         #[arg(long)]
         pg: Option<String>,
-        /// Optional JSON file mapping bridge names to commands (for Python/Node/WASM interop)
+        /// Optional bridges.json mapping bridge names to ["cmd",...] or {"cmd":[...],"pool":4,"max_requests":100}
         #[arg(long)]
         bridges: Option<PathBuf>,
-        /// Optional static media/assets directory (served at /assets/ with Range streaming)
+        /// Optional static assets directory at /assets/ (Range streaming, precompressed .br/.gz, immutable versioned cache)
         #[arg(long)]
         assets: Option<PathBuf>,
-        /// Optional uploads directory for multipart file uploads (served at /uploads/)
+        /// Optional uploads directory for multipart file uploads (served at /uploads/ with sandbox CSP)
         #[arg(long)]
         uploads: Option<PathBuf>,
-        /// Rate limit for GET requests per IP per minute (0 = unlimited)
+        /// Sharded rate limit for GET requests per IP per minute (0 = unlimited)
         #[arg(long, default_value_t = 180)]
         rate_get: usize,
-        /// Rate limit for POST/PUT/DELETE/PATCH requests per IP per minute (0 = unlimited)
+        /// Sharded rate limit for POST/PUT/DELETE/PATCH requests per IP per minute (0 = unlimited)
         #[arg(long, default_value_t = 30)]
         rate_post: usize,
         /// Max request/upload body size in MB

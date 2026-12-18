@@ -2,6 +2,15 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.1.8] — 2026-12-18
+
+### Performance, Concurrency & Docs
+- **Sharded Rate Limiter (`src/auth.rs`):** Replaced the single global `Mutex<HashMap>` rate limiter with a 16-shard FNV-1a sharded map to reduce lock contention under concurrent traffic while preserving the global 25,000-bucket cap and oldest-half eviction.
+- **Concurrent SQLite WAL Read Pool & Configurable `PgPool` (`src/db.rs`):** Added a bounded read-only SQLite WAL connection pool (`AILANM_SQLITE_READ_POOL_MAX`, default `8`, `PRAGMA query_only=ON`) for parallel `select`, `count`, `kv_get`, and `is_jti_revoked` queries, and increased default PostgreSQL `PgPool` size to `32` (configurable `4..=256` via `AILANM_PG_POOL_MAX`).
+- **Concurrency-Gated & Pooled NDJSON Bridges (`src/bridge.rs`):** Added a global concurrency semaphore (`AILANM_BRIDGE_MAX_CONCURRENT`, default `16`), adaptive wait backoff for one-shot commands, and optional persistent NDJSON worker pools in `bridges.json` (`{"cmd": [...], "pool": 4, "max_requests": 100}`) with automatic worker recycling on `max_requests`/error/timeout.
+- **Zero-BREACH Pre-Compressed & Immutable `/assets/` (`src/runtime.rs`):** Added canonicalized `.br`/`.gz` sidecar serving with `Content-Encoding` + `Vary: Accept-Encoding` for public `/assets/` only (never `/uploads/` or dynamic HTML) and `Cache-Control: public, max-age=31536000, immutable` for versioned/hashed filenames.
+- **CLI `-h` & Documentation (`src/main.rs`, `README.md`, `docs/DEPLOYMENT.md`, `docs/ARCHITECTURE.md`, `docs/AI_REFERENCE.md`):** Updated `ailanm serve -h` help text with tuning env vars and pooled bridge syntax, documented all concurrency/caching options across guides, and bumped crate version to `0.1.8`.
+
 ## [v0.1.7] — 2026-12-17
 
 ### Security, Reliability & Audit Hardening

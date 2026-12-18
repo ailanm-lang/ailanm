@@ -84,7 +84,7 @@ ailanm serve app.aiw \
   --trust-proxy \
   --token-stdin
 ```
-- Uses **Rustls TLS** (`webpki-roots`) by default and a bounded 16-connection **`PgPool`**.
+- Uses **Rustls TLS** (`webpki-roots`) by default and a configurable **`PgPool`** (default `32`, tune via `AILANM_PG_POOL_MAX`, range `4..=256`).
 - Use `sslmode=disable` only for trusted private/local development links.
 
 ---
@@ -104,4 +104,16 @@ ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 ## 6. Server Security Tiers & External Bridges
 
 - **Standard VPS vs. Confidential VM:** On a standard Linux VPS, `ailanm serve` automatically enables `PR_SET_DUMPABLE=0` (blocks core dumps and non-root `ptrace`) and best-effort `mlockall` (keeps secrets out of swap). If you need hardware-level protection of active RAM even from the host hypervisor, deploy the exact same static binary on a **Confidential VM (`AMD SEV-SNP` / `Intel TDX`)** — no code changes required.
-- **External Bridges (`bridges.json`):** `⌘70` subprocesses run with a cleared environment, 30s timeout, and 4 MB output cap, but without filesystem/network namespaces. Only register trusted scripts, or wrap commands with `bubblewrap` (`bwrap`) / a dedicated unprivileged user.
+- **External Bridges (`bridges.json`):** `⌘70` supports both one-shot commands (`["python3", "script.py"]`) and persistent NDJSON worker pools (`{"cmd": ["node", "worker.js"], "pool": 4, "max_requests": 100}`). Workers receive 1 JSON line on `stdin` and return 1 JSON/text line on `stdout`, automatically recycle after `max_requests` to prevent cross-request state leaks, and are bounded globally by `AILANM_BRIDGE_MAX_CONCURRENT` (default `16`, range `1..=128`). Subprocesses run with a cleared environment, 30s timeout, and 4 MB output cap, without filesystem/network namespaces — only register trusted scripts or wrap with `bubblewrap` (`bwrap`) / an unprivileged user.
+
+---
+
+## 7. Concurrency, Pooling & Static Asset Tuning
+
+| Tuning Lever | Default | Range / Behavior |
+| :--- | :--- | :--- |
+| `AILANM_SQLITE_READ_POOL_MAX` | `8` | `1..=64` concurrent read-only SQLite WAL connections (`PRAGMA query_only=ON`) |
+| `AILANM_PG_POOL_MAX` | `32` | `4..=256` pooled PostgreSQL connections |
+| `AILANM_BRIDGE_MAX_CONCURRENT` | `16` | `1..=128` global concurrent `⌘70` bridge executions |
+| Pre-compressed `/assets/` | Auto | Place `.br` or `.gz` sidecars next to `/assets/` files (e.g., `styles.v59.css.br`); served with `Content-Encoding` + `Vary: Accept-Encoding` (never applied to `/uploads/` or dynamic HTML to prevent BREACH) |
+| Immutable `/assets/` caching | Auto | Versioned (`app.v20.js`) and 8+ hex content-hashed (`main.a1b2c3d4.js`) assets automatically emit `Cache-Control: public, max-age=31536000, immutable` |

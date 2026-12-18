@@ -157,7 +157,7 @@ ailanm serve app.aiw \
   --log-file ./app.log
 ```
 
-Every dynamic route response enforces HSTS preload, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `COOP`, `COEP`, `CORP`, and `Cache-Control: no-store` (except `⌘94` raw responses like `/robots.txt` / `/sitemap.xml` which omit `no-store`; HTML responses also enforce per-request cryptographic CSP `nonce`). Static `/assets/` and `/uploads/` use `Cache-Control: public, max-age=86400` + `ETag`, with `/uploads/` additionally sandboxed via `Content-Security-Policy: default-src 'none'; sandbox`.
+Every dynamic route response enforces HSTS preload, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `COOP`, `COEP`, `CORP`, and `Cache-Control: no-store` (except `⌘94` raw responses like `/robots.txt` / `/sitemap.xml` which omit `no-store`; HTML responses also enforce per-request cryptographic CSP `nonce`). Static `/assets/` automatically serves pre-compressed `.br`/`.gz` sidecars (`Content-Encoding` + `Vary: Accept-Encoding`), emits `Cache-Control: public, max-age=31536000, immutable` for versioned (`*.v20.js`) or 8+ hex-hashed filenames (and `max-age=86400` otherwise) + `ETag`. `/uploads/` is never pre-compressed and is additionally sandboxed via `Content-Security-Policy: default-src 'none'; sandbox`.
 
 - **Proxy Headers (`--trust-proxy`):** `X-Real-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto` are only trusted from loopback proxies (`127.0.0.1`/`::1`) unless `--trust-proxy` is enabled.
 - **SSRF & Outbound Limits (`⌘71` / `⌘72`):** Only public IPs are allowed by default for both HTTP fetches (`http://`/`https://`, `15s` timeout, `4 MB` max response, no redirects) and SMTP relays (`⌘72`). Use `--allow-private-fetch` only if private/loopback destinations are intentionally required.
@@ -171,6 +171,7 @@ Every dynamic route response enforces HSTS preload, `X-Frame-Options: DENY`, `X-
 - **Machine-Readable CLI (`--json`):** Pass `--json` to `init`, `seal-keypair`, `check`, `test`, `rekey`, `rekey-vault`, or `serve --daemon` for structured JSON output (including structured `{"ok":false,"error":"..."}` errors).
 - **Direct `◈IR1` Recovery (`unseal --ir1`):** `ailanm unseal -i app.aiw --ir1` reconstructs clean, valid `◈IR1` source directly (always emitting `hex:` / `b64:` prefixes).
 - **CORS & Static Caching:** Setting `--cors-origin` automatically enables `OPTIONS` preflight (`204`) + `Vary: Origin`. Static `/assets/` and `/uploads/` automatically emit `ETag` and serve `304 Not Modified`.
+- **Concurrency & Pool Tuning:** Rate limiting uses a 16-shard sliding window. Tune pools via `AILANM_SQLITE_READ_POOL_MAX` (default `8`), `AILANM_PG_POOL_MAX` (default `32`), and `AILANM_BRIDGE_MAX_CONCURRENT` (default `16`). `bridges.json` accepts both `["cmd", ...]` (one-shot) and `{"cmd": [...], "pool": 4, "max_requests": 100}` (persistent NDJSON worker pool).
 
 ---
 
