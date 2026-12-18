@@ -2,6 +2,14 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.2.0] — 2026-12-18
+
+### Human-Readable `.ail` Frontend & Compile-Time Zero-Trust Enforcement
+- **`.ail` Compiler & Decompiler (`src/ail.rs`):** Added a zero-dependency, zero-`unsafe` human-readable `.ail` language frontend that compiles cleanly to canonical `◈IR1` (`AppProgram`) and decompiles back via `program_to_ail` while keeping production artifacts 100% encrypted (`◈AIW2` Braille).
+- **Compile-Time Security & Privacy Guarantees (`src/ail.rs`):** Enforces mandatory trust zones (`[E201]` — auto-wrapping `zone member`/`admin`/`role(...)` in fail-closed `401`/`403` guards), anti-leak taint checks (`[E104]` — blocking `sealed`/`ephemeral` variables from `emit`/`json`/`text`/`audit`/`raw`/`ws.*`), secret hashing enforcement (`[E305]` — requiring `hash.argon2id(...)` for `secret` vault fields), and automatic `◈VAULT1` (`⌘4F`) + blind-index (`⌘4B`) wrapping on `vault` table inserts.
+- **CLI Integration (`src/main.rs`, `src/ir.rs`):** Added `ailanm compile` (with `--ail` for `◈IR1` → `.ail` conversion), `ailanm spec --ail`, and `ailanm unseal --ail`, and upgraded `check`, `test`, and `seal` to auto-detect both `.ail` and `◈IR1` seamlessly.
+- **Documentation (`docs/AIL_LANGUAGE.md`, `README.md`, `docs/ARCHITECTURE.md`, `docs/AI_REFERENCE.md`, `AI_SKILL.md`):** Added complete `.ail` language guide and updated all docs, specs, and `-h` help text.
+
 ## [v0.1.8] — 2026-12-18
 
 ### Performance, Concurrency & Docs

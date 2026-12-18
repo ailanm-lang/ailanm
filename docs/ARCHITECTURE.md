@@ -8,7 +8,7 @@ AILanm is designed around a single core principle: **AI agents should be able to
 
 ```mermaid
 flowchart LR
-    AI["AI Agent / Compiler"] -->|"◈IR1 (Symbolic Opcodes + hex/b64)"| Check["ailanm check & test"]
+    AI["Human Team / AI Agent"] -->|".ail (Human-Readable) or ◈IR1"| Check["ailanm compile / check / test"]
     Check -->|"256-bit build_salt + Fisher-Yates Shuffle"| Seal["ailanm seal (--seal-pk spk)"]
     Seal -->|"AONT (BLAKE3) + XChaCha20-Poly1305"| AIW["app.aiw (◈AIW2 Braille)"]
     Owner["Site Owner (Offline ssk)"] -->|"--token-stdin / --token-file"| Serve["ailanm serve (RAM-only Unseal)"]

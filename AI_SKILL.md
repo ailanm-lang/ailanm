@@ -11,3 +11,6 @@ When building or updating a website in **AILanm**:
 7. Always seal sensitive/confidential user data with `⌘4F(expr)` before storing in SQLite/PostgreSQL (`⌘51`), and use `⌘4B(expr)` for Zero-PII blind-index lookups.
 8. Validate with `ailanm check`, dry-run GET routes with `ailanm test` (pass `--json` for structured output), and seal via `ailanm seal --token-stdin -o app.aiw` (`◈AIW1`) or `ailanm seal --seal-pk <ailanm_spk_...> -o app.aiw` (`◈AIW2`, zero secrets needed).
 9. For external APIs/webhooks use `⌘71`, and for Python/Node/Go logic use `⌘70`.
+
+## Human-Readable `.ail` Mode
+- You may also author human-auditable `.ail` source (run `ailanm spec --ail` for the complete syntax) — `ailanm check`, `ailanm test`, `ailanm compile`, and `ailanm seal --seal-pk` all auto-detect `.ail` and enforce compile-time trust zones (`[E201]`), anti-leak checks (`[E104]`), and Argon2id hashing (`[E305]`).

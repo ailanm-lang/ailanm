@@ -42,7 +42,7 @@ Every modern web stack forces an uncomfortable trade-off:
 
 **AILanm flips the entire security model upside down:**
 
-1. **AI Writes Compact Opcodes (`◈IR1`) — Zero Ambiguity:** Built specifically for AI agents (`⌘01`–`⌘94` + `hex:`/`b64:`/`bin:` literals). No verbose boilerplate, no syntax drift, and instant validation with `ailanm check` and `ailanm test`.
+1. **Human-Readable `.ail` & Machine-Exact `◈IR1`:** Human engineering teams and AI agents can author clean, auditable `.ail` source with **compile-time security enforcement** (mandatory trust `zone`s, auto-`◈VAULT1` PII sealing, `ephemeral` anti-leak checks, and `secret` Argon2id enforcement) — or emit `◈IR1` opcodes directly (`⌘01`–`⌘94`).
 2. **Blind-Seal Without Secrets (`◈AIW2`):** Give your AI agent or CI pipeline **only a public key (`ailanm_spk_...`)**. It can compile, shuffle opcodes, and seal production builds endlessly — without ever being able to unseal them.
 3. **Zero-Leak Runtime & Offline-Only PII (`◈VAULT1`):** `ailanm serve` unseals the Braille artifact into RAM, **immediately overwrites (`0x00`) the secret key before opening a socket**, stores sensitive DB fields encrypted offline-only (`◈VAULT1`), and rolls out updates with **zero `502`s and zero user logouts**.
 
@@ -53,10 +53,11 @@ Every modern web stack forces an uncomfortable trade-off:
 Your AI agent writes compact, machine-exact `◈IR1` — and seals it into an **All-Or-Nothing (`BLAKE3` + `XChaCha20-Poly1305`) Unicode Braille artifact** using only your public key:
 
 ```text
-  ◈IR1 Source (written by AI)
-  ◈IR1|⌘01:4869|⌘02[1,1,hex:]|⌘10[2F]{⌘20:01;⌘22(1,48656C6C6F)}
+  Human/AI Source (.ail — Git PR auditable, compile-time zero-trust checked)
+  app "Hi"
+  zone public -> GET "/" { layout dark; h1 "Hello" }
         │
-        ▼  ailanm seal --seal-pk ailanm_spk_... -o app.aiw
+        ▼  ailanm compile (optional) -> ◈IR1 -> ailanm seal --seal-pk ailanm_spk_... -o app.aiw
   ◈AIW2 Artifact (on disk / CI / server — 0 plaintext, 1-byte tamper = unrecoverable)
   ◈AIW2
   ⣟⡿⣷⣵⣰⣻⣽⢻⢯⢿⣷⣻⢿⣶⣵⣰⣻⣽⢻⢯⢿⣷⣻⢿...
@@ -103,7 +104,7 @@ irm https://raw.githubusercontent.com/ailanm-lang/ailanm/main/install.ps1 | iex
 cargo install --git https://github.com/ailanm-lang/ailanm --locked
 ```
 
-> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.1.8` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
+> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.2.0` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
 
 </details>
 
@@ -120,13 +121,13 @@ ailanm init
 # 2. Generate an Asymmetric Seal Keypair (◈AIW2) — share ONLY ailanm_spk_... with AI / CI
 ailanm seal-keypair
 
-# 3. Create a minimal ◈IR1 app ("Hi" on "/")
-printf '◈IR1|⌘01:4869|⌘02[1,1,hex:]|⌘10[2F]{⌘20:01;⌘22(1,48656C6C6F)}\n' > app.ir1
+# 3. Create a minimal human-readable .ail app ("Hi" on "/") — ◈IR1 is also supported
+printf 'app "Hi"\nzone public -> GET "/" { layout dark; h1 "Hello" }\n' > app.ail
 
-# 4. Validate syntax, dry-run test all GET routes, and blind-seal with your public key
-ailanm check -i app.ir1
-ailanm test -i app.ir1
-ailanm seal -i app.ir1 --seal-pk ailanm_spk_... -o app.aiw
+# 4. Validate syntax + security rules, dry-run test all GET routes, and blind-seal with your public key
+ailanm check -i app.ail
+ailanm test -i app.ail
+ailanm seal -i app.ail --seal-pk ailanm_spk_... -o app.aiw
 
 # 5. Boot the production server (prompts once for ailanm_ssk_..., unseals in RAM, then zeroizes)
 ailanm serve app.aiw --addr 127.0.0.1:8080 --db data.db
@@ -186,6 +187,7 @@ AILanm works out of the box on any server — the level of active-RAM protection
 
 | Guide | Purpose |
 | :--- | :--- |
+| **[Human-Readable `.ail` Language Guide](docs/AIL_LANGUAGE.md)** | Zero-trust `.ail` syntax, compile-time anti-leak/zone checks, and examples |
 | **[AI & Developer Reference](docs/AI_REFERENCE.md)** | Complete `◈IR1` opcode dictionary, runtime flags, and security details |
 | **[AI Authoring Skill](AI_SKILL.md)** | Drop-in system instructions for AI coding agents |
 | **[Architecture & Cryptography](docs/ARCHITECTURE.md)** | Zero-trust pipeline, AONT, `◈AIW2`, `◈VAULT1`, and `SO_REUSEPORT` internals |

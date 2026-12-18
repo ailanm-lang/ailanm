@@ -1770,7 +1770,7 @@ pub fn unshuffle_build(mut build: ShuffledBuild) -> Result<AppProgram, IrError> 
 
 pub fn print_ai_spec() -> &'static str {
     r#"=== AILanm ◈IR1 AI-Only Language Specification ===
-Format: ◈IR1|<top_segments>  (NO English keywords; literals MUST be hex, b64:<base64>, or bin:<01bits>)
+Format: ◈IR1|<top_segments>  (Machine-exact IR; run `ailanm spec --ail` for human-readable .ail syntax)
 
 Top-Level Opcodes:
   ⌘01:<lit_app_name>                     App declaration
@@ -1825,7 +1825,7 @@ Route Statements (separated by ';' or '|'):
   ⌘94(<mime_expr>,<body_expr>)           Return raw text/XML/markdown response (for /robots.txt, /sitemap.xml, /llms.txt)
   $N=⌘50(<lit_table>,<expr_filter>)      Query DB (supports _search, _limit, _offset, _asc)
   $N=⌘57(<lit_table>,<expr_filter>)      Count matching DB rows (returns integer)
-  $N=⌘70(<lit_bridge>,<expr_payload>)    Call external language bridge (python/node/wasm)
+  $N=⌘70(<lit_bridge>,<expr_payload>)    Call external language bridge (one-shot or pooled NDJSON worker in bridges.json)
   $N=⌘71(<lit_meth>,<url>,<hdrs>,<body>) Outbound HTTPS/REST API call
   $N=⌘72(<cfg_map>,<to>,<subj>,<body>)   Send real TLS SMTP email (cfg: host,port,user,pass,from,html)
   $N=<expr>                              Assign register $0..$99

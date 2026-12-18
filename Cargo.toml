@@ -1,8 +1,8 @@
 [package]
 name = "ailanm"
-version = "0.1.8"
+version = "0.2.0"
 edition = "2021"
-description = "AILanm — AI-Native Zero-Human-Readable Web Programming Language, Cryptographic Sealer & Runtime"
+description = "AILanm — AI-Native Zero-Trust Web Language (.ail & ◈IR1), Cryptographic Sealer & Runtime"
 repository = "https://github.com/ailanm-lang/ailanm"
 license = "MIT OR Apache-2.0"
 

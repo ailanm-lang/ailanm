@@ -1,3 +1,4 @@
+mod ail;
 mod auth;
 mod bridge;
 mod crypto;
@@ -15,7 +16,7 @@ use zeroize::Zeroizing;
 #[command(
     name = "ailanm",
     version,
-    about = "AILanm — AI-Only Web Language & Cryptographic Engine",
+    about = "AILanm — AI-Native Zero-Trust Web Language (.ail & ◈IR1), Cryptographic Sealer & Runtime",
     after_help = "Repository: https://github.com/ailanm-lang/ailanm"
 )]
 struct Cli {
@@ -33,8 +34,24 @@ enum Commands {
     Init,
     /// Generate an X25519 Asymmetric Seal Keypair (`ailanm_spk_` / `ailanm_ssk_`) for blind AI sealing
     SealKeypair,
-    /// Print the AI-Only ◈IR1 Opcode Dictionary & Specification for AI agents
-    Spec,
+    /// Print the ◈IR1 Opcode Dictionary (default) or human-readable .ail specification (--ail)
+    Spec {
+        /// Print the human-readable .ail Zero-Trust Language specification instead of ◈IR1 opcodes
+        #[arg(long, default_value_t = false)]
+        ail: bool,
+    },
+    /// Compile .ail source into canonical ◈IR1 (default) or decompile ◈IR1/.ail into canonical .ail (--ail)
+    Compile {
+        /// Input .ail or ◈IR1 source file (omit or '-' to read from stdin)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Optional output file (.ir1 or .ail; omit to print to stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Output canonical human-readable .ail instead of ◈IR1 (converts ◈IR1 -> .ail or formats .ail)
+        #[arg(long, default_value_t = false)]
+        ail: bool,
+    },
     /// Encode a UTF-8 string into hex:, b64:, or bin: literal for ◈IR1 authoring
     Encode {
         /// Output format: auto (hex <=32B else b64), hex, b64, or bin
@@ -46,21 +63,21 @@ enum Commands {
         /// Input string or JSON (omit to read from stdin)
         text: Option<String>,
     },
-    /// Validate a ◈IR1 source file/stdin without sealing
+    /// Validate a .ail or ◈IR1 source file/stdin (including compile-time security rules) without sealing
     Check {
-        /// Input ◈IR1 file (omit or '-' to read from stdin)
+        /// Input .ail or ◈IR1 file (omit or '-' to read from stdin)
         #[arg(short, long)]
         input: Option<PathBuf>,
     },
-    /// Dry-run test all GET routes of a ◈IR1 source against an in-memory DB
+    /// Dry-run test all GET routes of a .ail or ◈IR1 source against an in-memory DB
     Test {
-        /// Input ◈IR1 file (omit or '-' to read from stdin)
+        /// Input .ail or ◈IR1 file (omit or '-' to read from stdin)
         #[arg(short, long)]
         input: Option<PathBuf>,
     },
-    /// Compile ◈IR1 with per-build shuffled opcodes and seal into ◈AIW1 (Master Token) or ◈AIW2 (Asymmetric Seal PK)
+    /// Compile .ail or ◈IR1 with per-build shuffled opcodes and seal into ◈AIW1 (Master Token) or ◈AIW2 (Asymmetric Seal PK)
     Seal {
-        /// Input ◈IR1 file (omit or '-' to read from stdin)
+        /// Input .ail or ◈IR1 file (omit or '-' to read from stdin)
         #[arg(short, long)]
         input: Option<PathBuf>,
         /// Output .aiw file
@@ -94,8 +111,11 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
         token_env: Option<String>,
         /// Output clean reconstructed ◈IR1 source instead of internal ShuffledBuild JSON
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "ail")]
         ir1: bool,
+        /// Output clean reconstructed human-readable .ail source instead of internal ShuffledBuild JSON
+        #[arg(long, default_value_t = false, conflicts_with = "ir1")]
+        ail: bool,
     },
     /// Rotate the Master Token (◈AIW1) or Seal Keypair (◈AIW2) and optionally re-wrap DB session key
     Rekey {
@@ -551,8 +571,51 @@ fn run() -> Result<(), String> {
                 println!("====================================================");
             }
         }
-        Commands::Spec => {
-            println!("{}", ir::print_ai_spec());
+        Commands::Spec { ail } => {
+            if ail {
+                println!("{}", ail::print_ail_spec());
+            } else {
+                println!("{}", ir::print_ai_spec());
+            }
+        }
+        Commands::Compile { input, output, ail: out_ail } => {
+            let mut raw = String::new();
+            match input {
+                Some(p) if p.to_str() != Some("-") => {
+                    raw = fs::read_to_string(p)
+                        .map_err(|e| format!("[ERROR] Failed to read input file: {}", e))?;
+                }
+                _ => {
+                    io::stdin()
+                        .read_to_string(&mut raw)
+                        .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
+                }
+            }
+            let (out_txt, fmt_key) = if out_ail {
+                let prog = ail::parse_source(&raw)
+                    .map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+                (ail::program_to_ail(&prog), "ail")
+            } else {
+                let ir_txt = ail::compile_to_ir1(&raw)
+                    .map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+                (ir_txt, "ir1")
+            };
+            if let Some(out_path) = output {
+                fs::write(&out_path, &out_txt)
+                    .map_err(|e| format!("[ERROR] Failed to write .{} output: {}", fmt_key, e))?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": true, "format": fmt_key, "output": out_path.display().to_string()})
+                    );
+                } else {
+                    println!("[OK] Compiled to {}", out_path.display());
+                }
+            } else if json_out {
+                println!("{}", serde_json::json!({"ok": true, fmt_key: out_txt}));
+            } else {
+                println!("{}", out_txt);
+            }
         }
         Commands::Encode { format, batch, text } => {
             use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -616,7 +679,7 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
                 }
             }
-            let app = ir::parse_ir1(&raw).map_err(|e| format!("[{}]", e))?;
+            let app = ail::parse_source(&raw).map_err(|e| format!("[{}]", e))?;
             if json_out {
                 println!(
                     "{}",
@@ -630,7 +693,7 @@ fn run() -> Result<(), String> {
                 );
             } else {
                 println!(
-                    "[OK] Valid ◈IR1: app='{}', routes={}, xss={}, csrf={}",
+                    "[OK] Valid AILanm source: app='{}', routes={}, xss={}, csrf={}",
                     app.name,
                     app.routes.len(),
                     app.xss_escape,
@@ -651,7 +714,7 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("[ERROR] Failed to read stdin: {}", e))?;
                 }
             }
-            let app = ir::parse_ir1(&raw).map_err(|e| format!("[PARSE ERROR] {}", e))?;
+            let app = ail::parse_source(&raw).map_err(|e| format!("[PARSE ERROR] {}", e))?;
             if !app.xss_escape || !app.csrf {
                 eprintln!("[WARN] Security flags relaxed: xss={}, csrf={}", app.xss_escape, app.csrf);
             }
@@ -689,7 +752,7 @@ fn run() -> Result<(), String> {
                 }
                 let src_str = std::str::from_utf8(&src)
                     .map_err(|e| format!("[COMPILE ERROR] Input is not valid UTF-8: {}", e))?;
-                let app = ir::parse_ir1(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+                let app = ail::parse_source(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
                 let compiled = Zeroizing::new(
                     ir::compile_shuffled(app).map_err(|e| format!("[COMPILE ERROR] {}", e))?,
                 );
@@ -741,7 +804,7 @@ fn run() -> Result<(), String> {
 
             let src_str = std::str::from_utf8(&src)
                 .map_err(|e| format!("[COMPILE ERROR] Input is not valid UTF-8: {}", e))?;
-            let app = ir::parse_ir1(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
+            let app = ail::parse_source(src_str).map_err(|e| format!("[COMPILE ERROR] {}", e))?;
             let compiled = Zeroizing::new(
                 ir::compile_shuffled(app).map_err(|e| format!("[COMPILE ERROR] {}", e))?,
             );
@@ -763,6 +826,7 @@ fn run() -> Result<(), String> {
             token_file,
             token_env,
             ir1,
+            ail: out_ail,
         } => {
             let token = read_secret_from_flags(
                 token_stdin,
@@ -775,17 +839,26 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
             let pt = crypto::unseal_aiw_auto(&aiw, &token)
                 .map_err(|e| format!("[ERROR] {}", e))?;
-            if ir1 {
+            if ir1 || out_ail {
                 let build: ir::ShuffledBuild = serde_json::from_slice(&pt)
                     .map_err(|e| format!("[ERROR] Corrupt ShuffledBuild inside .aiw: {}", e))?;
                 let app = ir::unshuffle_build(build)
                     .map_err(|e| format!("[ERROR] Corrupt opcode_map inside .aiw: {}", e))?;
-                let ir_txt = ir::program_to_ir1(&app)
-                    .map_err(|e| format!("[ERROR] {}", e))?;
-                if json_out {
-                    println!("{}", serde_json::json!({"ok": true, "ir1": ir_txt}));
+                if out_ail {
+                    let ail_txt = ail::program_to_ail(&app);
+                    if json_out {
+                        println!("{}", serde_json::json!({"ok": true, "ail": ail_txt}));
+                    } else {
+                        println!("{}", ail_txt);
+                    }
                 } else {
-                    println!("{}", ir_txt);
+                    let ir_txt = ir::program_to_ir1(&app)
+                        .map_err(|e| format!("[ERROR] {}", e))?;
+                    if json_out {
+                        println!("{}", serde_json::json!({"ok": true, "ir1": ir_txt}));
+                    } else {
+                        println!("{}", ir_txt);
+                    }
                 }
             } else if json_out {
                 let text = String::from_utf8_lossy(&pt);
