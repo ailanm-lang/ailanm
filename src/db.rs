@@ -1,11 +1,28 @@
 use postgres::{Client as PgClient, NoTls};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const PG_POOL_MAX: usize = 16;
+const PG_POOL_DEFAULT_MAX: usize = 32;
+const SQLITE_READ_POOL_DEFAULT_MAX: usize = 8;
+
+fn configured_pg_pool_max() -> usize {
+    std::env::var("AILANM_PG_POOL_MAX")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(4, 256))
+        .unwrap_or(PG_POOL_DEFAULT_MAX)
+}
+
+fn configured_sqlite_read_pool_max() -> usize {
+    std::env::var("AILANM_SQLITE_READ_POOL_MAX")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(SQLITE_READ_POOL_DEFAULT_MAX)
+}
 
 fn pg_tls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
     let root_store =
@@ -62,6 +79,7 @@ struct PgPoolState {
 #[derive(Clone)]
 pub struct PgPool {
     dsn: String,
+    max_conns: usize,
     inner: Arc<(Mutex<PgPoolState>, Condvar)>,
 }
 
@@ -75,7 +93,7 @@ impl<'a> Drop for PgConnGuard<'a> {
         let (lock, cvar) = &*self.pool.inner;
         if let Ok(mut st) = lock.lock() {
             if let Some(c) = self.client.take() {
-                if !c.is_closed() && st.idle.len() < PG_POOL_MAX {
+                if !c.is_closed() && st.idle.len() < self.pool.max_conns {
                     st.idle.push((c, Instant::now()));
                 }
             }
@@ -89,6 +107,7 @@ impl PgPool {
     fn new(dsn: String, initial: PgClient) -> Self {
         Self {
             dsn,
+            max_conns: configured_pg_pool_max(),
             inner: Arc::new((
                 Mutex::new(PgPoolState {
                     idle: vec![(initial, Instant::now())],
@@ -111,7 +130,7 @@ impl PgPool {
                     st.active += 1;
                     break Some(entry);
                 }
-                if st.active < PG_POOL_MAX {
+                if st.active < self.max_conns {
                     st.active += 1;
                     break None;
                 }
@@ -123,7 +142,7 @@ impl PgPool {
                     .wait_timeout(st, rem)
                     .map_err(|_| "DB pool lock poisoned".to_string())?;
                 st = next_st;
-                if wait_res.timed_out() && st.idle.is_empty() && st.active >= PG_POOL_MAX {
+                if wait_res.timed_out() && st.idle.is_empty() && st.active >= self.max_conns {
                     return Err("Postgres connection pool timed out after 10s".to_string());
                 }
             }
@@ -161,9 +180,145 @@ impl PgPool {
     }
 }
 
+struct SqliteReadPoolState {
+    idle: Vec<Connection>,
+    active: usize,
+}
+
+#[derive(Clone)]
+pub struct SqliteReadPool {
+    path: PathBuf,
+    max_conns: usize,
+    inner: Arc<(Mutex<SqliteReadPoolState>, Condvar)>,
+}
+
+struct SqliteReadGuard<'a> {
+    pool: &'a SqliteReadPool,
+    conn: Option<Connection>,
+}
+
+impl<'a> Drop for SqliteReadGuard<'a> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.pool.inner;
+        if let Ok(mut st) = lock.lock() {
+            if let Some(c) = self.conn.take() {
+                if st.idle.len() < self.pool.max_conns {
+                    st.idle.push(c);
+                }
+            }
+            st.active = st.active.saturating_sub(1);
+            cvar.notify_one();
+        }
+    }
+}
+
+impl SqliteReadPool {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            max_conns: configured_sqlite_read_pool_max(),
+            inner: Arc::new((
+                Mutex::new(SqliteReadPoolState {
+                    idle: Vec::new(),
+                    active: 0,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn open_readonly(&self) -> Result<Connection, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags)
+            .map_err(|e| format!("SQLite reader open error: {}", e))?;
+        conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")
+            .map_err(|e| format!("SQLite reader pragma error: {}", e))?;
+        Ok(conn)
+    }
+
+    fn checkout(&self) -> Result<SqliteReadGuard<'_>, String> {
+        let (lock, cvar) = &*self.inner;
+        const READ_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+        let deadline = Instant::now() + READ_WAIT_TIMEOUT;
+        let maybe_conn = {
+            let mut st = lock
+                .lock()
+                .map_err(|_| "SQLite read pool lock poisoned".to_string())?;
+            loop {
+                if let Some(c) = st.idle.pop() {
+                    st.active += 1;
+                    break Some(c);
+                }
+                if st.active < self.max_conns {
+                    st.active += 1;
+                    break None;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err("SQLite read pool timed out after 5s".to_string());
+                }
+                let (next_st, wait_res) = cvar
+                    .wait_timeout(st, rem)
+                    .map_err(|_| "SQLite read pool lock poisoned".to_string())?;
+                st = next_st;
+                if wait_res.timed_out() && st.idle.is_empty() && st.active >= self.max_conns {
+                    return Err("SQLite read pool timed out after 5s".to_string());
+                }
+            }
+        };
+
+        let mut guard = SqliteReadGuard {
+            pool: self,
+            conn: None,
+        };
+        let conn = match maybe_conn {
+            Some(c) => c,
+            None => self.open_readonly()?,
+        };
+        guard.conn = Some(conn);
+        Ok(guard)
+    }
+
+    fn with_conn<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&Connection) -> Result<R, String>,
+    {
+        let guard = self.checkout()?;
+        let conn = guard.conn.as_ref().ok_or("Missing pooled SQLite reader")?;
+        f(conn)
+    }
+}
+
+#[derive(Clone)]
+pub struct SqlitePool {
+    writer: Arc<Mutex<Connection>>,
+    readers: Option<SqliteReadPool>,
+}
+
+impl SqlitePool {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Connection>> {
+        self.writer.lock()
+    }
+
+    fn with_read<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&Connection) -> Result<R, String>,
+    {
+        if let Some(ref pool) = self.readers {
+            pool.with_conn(f)
+        } else {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "DB lock poisoned".to_string())?;
+            f(&conn)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum DbBackend {
-    Sqlite(Arc<Mutex<Connection>>),
+    Sqlite(SqlitePool),
     Postgres(PgPool),
 }
 
@@ -191,7 +346,8 @@ pub fn valid_ident(s: &str) -> bool {
 
 impl Database {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| format!("DB open error: {}", e))?;
+        let path_ref = path.as_ref();
+        let conn = Connection::open(path_ref).map_err(|e| format!("DB open error: {}", e))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA busy_timeout=5000;
@@ -234,8 +390,18 @@ impl Database {
         )
         .map_err(|e| format!("DB schema error: {}", e))?;
 
+        let path_str = path_ref.to_string_lossy();
+        let is_memory = path_ref == Path::new(":memory:") || path_str.starts_with("file::memory:");
+        let readers = if is_memory {
+            None
+        } else {
+            Some(SqliteReadPool::new(path_ref.to_path_buf()))
+        };
         Ok(Self {
-            backend: DbBackend::Sqlite(Arc::new(Mutex::new(conn))),
+            backend: DbBackend::Sqlite(SqlitePool {
+                writer: Arc::new(Mutex::new(conn)),
+                readers,
+            }),
         })
     }
 
@@ -341,7 +507,7 @@ impl Database {
         let mut results = Vec::new();
         match &self.backend {
             DbBackend::Sqlite(c) => {
-                let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                let pushed = c.with_read(|conn| {
                 let mut where_clauses = vec!["tbl = ?1".to_string()];
                 let mut bind_vals: Vec<rusqlite::types::Value> =
                     vec![rusqlite::types::Value::Text(table.to_string())];
@@ -441,7 +607,9 @@ impl Database {
                         }
                     }
                 }
-                if push_sql_pag {
+                Ok(push_sql_pag)
+                })?;
+                if pushed {
                     return Ok(results);
                 }
             }
@@ -589,15 +757,14 @@ impl Database {
             .is_some_and(|s| !s.is_empty());
         if !has_field_filter && !has_search {
             return match &self.backend {
-                DbBackend::Sqlite(c) => {
-                    let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                DbBackend::Sqlite(c) => c.with_read(|conn| {
                     conn.query_row(
                         "SELECT COUNT(*) FROM _ailanm_records WHERE tbl = ?1",
                         params![table],
                         |r| r.get::<_, i64>(0),
                     )
                     .map_err(|e| format!("DB count error: {}", e))
-                }
+                }),
                 DbBackend::Postgres(pool) => pool.with_pg(|pg| {
                     let row = pg
                         .query_one(
@@ -1237,8 +1404,7 @@ impl Database {
 
     pub fn kv_get(&self, key: &str) -> Result<Option<String>, String> {
         match &self.backend {
-            DbBackend::Sqlite(c) => {
-                let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            DbBackend::Sqlite(c) => c.with_read(|conn| {
                 match conn.query_row("SELECT v FROM _ailanm_kv WHERE k = ?1", params![key], |r| {
                     r.get(0)
                 }) {
@@ -1246,7 +1412,7 @@ impl Database {
                     Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
                     Err(e) => Err(format!("SQLite kv_get error: {}", e)),
                 }
-            }
+            }),
             DbBackend::Postgres(pool) => pool.with_pg(|pg| {
                 let row = pg
                     .query_opt("SELECT v FROM _ailanm_kv WHERE k = $1", &[&key])
@@ -1303,8 +1469,7 @@ impl Database {
     pub fn is_jti_revoked(&self, jti: &str) -> Result<bool, String> {
         let now = now_secs();
         match &self.backend {
-            DbBackend::Sqlite(c) => {
-                let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            DbBackend::Sqlite(c) => c.with_read(|conn| {
                 match conn.query_row(
                     "SELECT 1 FROM _ailanm_revoked WHERE jti = ?1 AND exp >= ?2",
                     params![jti, now],
@@ -1314,7 +1479,7 @@ impl Database {
                     Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
                     Err(e) => Err(format!("SQLite revocation check error: {}", e)),
                 }
-            }
+            }),
             DbBackend::Postgres(pool) => pool.with_pg(|pg| {
                 let row = pg
                     .query_opt(

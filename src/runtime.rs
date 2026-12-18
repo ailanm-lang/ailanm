@@ -705,6 +705,66 @@ fn decode_static_rel_path(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+fn accepts_encoding(hdrs: &HeaderMap, enc: &str) -> bool {
+    let Some(ae) = get_hdr(hdrs, "accept-encoding") else {
+        return false;
+    };
+    for part in ae.split(',') {
+        let mut segs = part.split(';');
+        let name = segs.next().unwrap_or("").trim();
+        if name.eq_ignore_ascii_case(enc) {
+            let zero_q = segs.any(|p| {
+                let kv = p.trim();
+                kv.strip_prefix("q=")
+                    .or_else(|| kv.strip_prefix("Q="))
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
+            if !zero_q {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_immutable_asset_name(rel_path: &str) -> bool {
+    let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let parts: Vec<&str> = fname.split('.').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    // Matches versioned assets like `app.v20.js`, `styles.v59.css`, or content-hashed `main.a1b2c3d4.js`
+    parts[1..parts.len() - 1].iter().any(|seg| {
+        (seg.len() >= 2
+            && (seg.starts_with('v') || seg.starts_with('V'))
+            && seg[1..].bytes().all(|b| b.is_ascii_digit()))
+            || (seg.len() >= 8 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+fn find_precompressed_asset(
+    base_canon: &Path,
+    target_canon: &Path,
+    hdrs: &HeaderMap,
+) -> Option<(PathBuf, &'static str)> {
+    // Only consider pre-compressed sidecars (.br / .gz) for public /assets/ (zero BREACH risk).
+    for (enc, ext) in [("br", "br"), ("gzip", "gz")] {
+        if accepts_encoding(hdrs, enc) {
+            let mut os = target_canon.as_os_str().to_os_string();
+            os.push(".");
+            os.push(ext);
+            let cand = PathBuf::from(os);
+            if let Ok(canon) = fs::canonicalize(&cand) {
+                if canon.starts_with(base_canon) && canon.is_file() {
+                    return Some((canon, enc));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_static_dir(
     base_dir: &Path,
@@ -723,7 +783,25 @@ fn serve_static_dir(
         return None;
     }
 
-    let meta = fs::metadata(&target_canon).ok()?;
+    let has_range = get_hdr(hdrs, "range").is_some();
+    let precompressed = if !is_uploads && !has_range {
+        find_precompressed_asset(&base_canon, &target_canon, hdrs)
+    } else {
+        None
+    };
+    let serve_path = precompressed
+        .as_ref()
+        .map(|(p, _)| p.as_path())
+        .unwrap_or(target_canon.as_path());
+    let content_encoding = precompressed.as_ref().map(|(_, enc)| *enc);
+
+    let cache_ctrl = if !is_uploads && is_immutable_asset_name(&clean_rel) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=86400"
+    };
+
+    let meta = fs::metadata(serve_path).ok()?;
     let total = meta.len();
     let mtime_secs = meta
         .modified()
@@ -731,7 +809,10 @@ fn serve_static_dir(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let etag = format!("W/\"{}-{}\"", total, mtime_secs);
+    let etag = match content_encoding {
+        Some(enc) => format!("W/\"{}-{}-{}\"", total, mtime_secs, enc),
+        None => format!("W/\"{}-{}\"", total, mtime_secs),
+    };
 
     if let Some(inm) = get_hdr(hdrs, "if-none-match") {
         if inm.split(',').any(|t| t.trim() == etag || t.trim() == "*") {
@@ -740,7 +821,10 @@ fn serve_static_dir(
                 .body(Body::empty())
                 .ok()?;
             add_hdr_resp(&mut resp, "ETag", &etag);
-            add_hdr_resp(&mut resp, "Cache-Control", "public, max-age=86400");
+            add_hdr_resp(&mut resp, "Cache-Control", cache_ctrl);
+            if !is_uploads {
+                add_hdr_resp(&mut resp, "Vary", "Accept-Encoding");
+            }
             apply_common_security_headers(&mut resp, None, false, is_https, csp_allow, cors_origin);
             if is_uploads {
                 add_hdr_resp(&mut resp, "Content-Security-Policy", "default-src 'none'; sandbox");
@@ -792,7 +876,7 @@ fn serve_static_dir(
                             "Content-Range",
                             &format!("bytes {}-{}/{}", start, end, total),
                         );
-                        add_hdr_resp(&mut resp, "Cache-Control", "public, max-age=86400");
+                        add_hdr_resp(&mut resp, "Cache-Control", cache_ctrl);
                         if force_attachment || mime == "application/octet-stream" || (is_uploads && mime == "image/svg+xml") {
                             add_hdr_resp(&mut resp, "Content-Disposition", "attachment");
                         }
@@ -824,7 +908,7 @@ fn serve_static_dir(
         apply_common_security_headers(&mut r, None, false, is_https, csp_allow, cors_origin);
         return Some(r);
     }
-    let bytes = fs::read(&target_canon).ok()?;
+    let bytes = fs::read(serve_path).ok()?;
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .body(Body::from(bytes))
@@ -832,7 +916,13 @@ fn serve_static_dir(
     add_hdr_resp(&mut resp, "Content-Type", mime);
     add_hdr_resp(&mut resp, "Accept-Ranges", "bytes");
     add_hdr_resp(&mut resp, "ETag", &etag);
-    add_hdr_resp(&mut resp, "Cache-Control", "public, max-age=86400");
+    add_hdr_resp(&mut resp, "Cache-Control", cache_ctrl);
+    if !is_uploads {
+        add_hdr_resp(&mut resp, "Vary", "Accept-Encoding");
+    }
+    if let Some(enc) = content_encoding {
+        add_hdr_resp(&mut resp, "Content-Encoding", enc);
+    }
     if force_attachment || mime == "application/octet-stream" || (is_uploads && mime == "image/svg+xml") {
         add_hdr_resp(&mut resp, "Content-Disposition", "attachment");
     }

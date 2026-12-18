@@ -13,7 +13,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-type RateMap = Arc<Mutex<HashMap<String, (Vec<i64>, i64)>>>;
+const RATE_SHARDS: usize = 16;
+const RATE_SHARD_PRUNE_THRESHOLD: usize = 1_250;
+const RATE_SHARD_HARD_CAP: usize = 1_563;
+
+type RateBucketMap = HashMap<String, (Vec<i64>, i64)>;
+type RateMap = Arc<Vec<Mutex<RateBucketMap>>>;
+
+fn new_rate_map() -> RateMap {
+    Arc::new((0..RATE_SHARDS).map(|_| Mutex::new(HashMap::new())).collect())
+}
+
+fn rate_shard_idx(key: &str) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) % RATE_SHARDS
+}
 
 #[derive(Clone)]
 pub struct AuthEngine {
@@ -82,7 +100,7 @@ impl AuthEngine {
             csrf_key,
             blind_key,
             otp_key,
-            rate_map: Arc::new(Mutex::new(HashMap::new())),
+            rate_map: new_rate_map(),
             revoked_jtis: Arc::new(Mutex::new(HashMap::new())),
             revoked_users: Arc::new(Mutex::new(HashMap::new())),
             db: None,
@@ -119,7 +137,7 @@ impl AuthEngine {
             csrf_key,
             blind_key,
             otp_key,
-            rate_map: Arc::new(Mutex::new(HashMap::new())),
+            rate_map: new_rate_map(),
             revoked_jtis: Arc::new(Mutex::new(HashMap::new())),
             revoked_users: Arc::new(Mutex::new(HashMap::new())),
             db: Some(db),
@@ -166,20 +184,21 @@ impl AuthEngine {
         B64.encode(b)
     }
 
-    /// Sliding-window IP rate limiter. Returns true if allowed, false if rate-limited.
+    /// Sharded sliding-window IP rate limiter. Returns true if allowed, false if rate-limited.
     pub fn check_rate_limit(&self, key: &str, max_hits: usize, window_secs: i64) -> bool {
         let now = now_secs();
         let cutoff = now - window_secs;
-        let mut map = match self.rate_map.lock() {
+        let shard = &self.rate_map[rate_shard_idx(key)];
+        let mut map = match shard.lock() {
             Ok(m) => m,
             Err(_) => return false,
         };
-        if map.len() > 20_000 {
+        if map.len() > RATE_SHARD_PRUNE_THRESHOLD {
             map.retain(|_, (v, win)| {
                 let bucket_cutoff = now - *win;
                 v.last().map(|&t| t >= bucket_cutoff).unwrap_or(false)
             });
-            if map.len() > 25_000 {
+            if map.len() > RATE_SHARD_HARD_CAP {
                 // Evict oldest half of buckets instead of wiping active attacker limits.
                 let mut by_ts: Vec<(String, i64)> = map
                     .iter()
