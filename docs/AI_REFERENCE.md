@@ -186,7 +186,7 @@ Every dynamic route response enforces HSTS preload, `X-Frame-Options: DENY`, `X-
 - Validate & Seal in one pipeline:
   `echo '◈IR1|...' | ./ailanm check && { echo "$MASTER_TOKEN"; echo '◈IR1|...'; } | ./ailanm seal --token-stdin -o app.aiw`
 
-## v0.3.0 Additions (`import`, `tx` / `⌘58`, `sign-db`, `--encrypt-db`)
+## Multi-File Imports, Atomic Transactions (`tx` / `⌘58`) & DB Security
 
 - **Multi-file `.ail`:** `import "relative/file.ail"` at top level (max depth 16, max 64 files; `[E004]` blocks traversal/symlinks/cycles).
 - **Atomic DB Transaction:** `.ail` `tx { ... }` compiles to `◈IR1` `⌘58{...}`. Automatically rolls back on error or `HTTP >= 400`.

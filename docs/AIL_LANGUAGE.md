@@ -111,7 +111,7 @@ ailanm seal -i app.ail --seal-pk ailanm_spk_... -o app.aiw
 ailanm unseal -i app.aiw --ail
 ```
 
-## Multi-File Modules (`import`) & Folder Recovery (v0.3.0)
+## Multi-File Modules (`import`) & Folder Recovery
 
 Split large `.ail` apps across clean subdirectories using top-level `import`:
 
@@ -130,18 +130,18 @@ import "routes/admin.ail"
   ailanm unseal -i app.aiw --ail --out-dir ./recovered_src
   ```
 
-## Atomic Transactions (`tx { ... }`) (v0.3.0)
+## Atomic Transactions (`tx { ... }`)
 
 Wrap multi-step database mutations in `tx { ... }` (`⌘58{...}` in `◈IR1`) for ACID atomicity with zero raw SQL:
 
 ```ail
 zone admin -> POST "/admin/users/:id/update" {
-  let target_id = param.id
-  let new_role = body.role
+  let target_id = req.id
+  let new_role = req.role
   tx {
     db.update "users", { id: target_id }, { role: new_role }
     audit "admin.role_change", concat(session.user, " -> ", target_id, ":", new_role)
-    session.revoke target_id
+    session.revoke_all target_id
   }
   emit { ok: true }
 }
@@ -151,7 +151,7 @@ zone admin -> POST "/admin/users/:id/update" {
 
 ## Zero-Trust Admin User Management Panel Pattern
 
-Combine `zone admin`, `vault`, `tx { ... }`, `session.revoke`, and `row_mac` / `--encrypt-db`:
+Combine `zone admin`, `vault`, `tx { ... }`, `session.revoke_all`, and `row_mac` / `--encrypt-db`:
 - **Route Isolation:** Every `/admin/*` route starts with `zone admin -> ...` (compile-time fail-closed `403 Forbidden` for non-admin sessions).
 - **DB Tamper Blocking:** Even with direct DB file access, nobody can promote themselves to `admin` without the Master Token / Seal SK because `row_mac` verification fails closed on read.
-- **Immediate Session Cut:** Password resets, role downgrades, and user deletions call `session.revoke target_id` inside `tx { ... }` so active cookies/WebSockets are invalidated immediately.
+- **Immediate Session Cut:** Password resets, role downgrades, and user deletions call `session.revoke_all target_id` inside `tx { ... }` so active cookies/WebSockets are invalidated immediately.

@@ -22,7 +22,7 @@ Please do **not** open a public GitHub issue for unpatched security vulnerabilit
 - **Offline-Only `◈VAULT1` Recovery:** `ailanm_sk_...` is never stored on the server. Losing your Vault private key makes sealed `◈VAULT1` fields permanently unrecoverable.
 - **External Bridges (`⌘70` / `bridges.json`):** Subprocesses clear environment variables and enforce a 30s timeout + 4 MB output cap, but are **not** OS-sandboxed for filesystem or network access. Only register trusted admin-controlled scripts, or wrap bridge commands with `bubblewrap` (`bwrap`) / an unprivileged OS user in production.
 
-## Database Integrity, Encryption & Honest Threat Model (v0.3.0)
+## Database Integrity, Encryption & Honest Threat Model
 
 - **Keyed BLAKE3 Row MAC (`row_mac`, default ON):** Every record in `_ailanm_records` is signed with a domain-separated 256-bit key (`AILanm::DbRowMac::v1`) bound to `(table, id, canonical_json)`. Out-of-band DB edits, row swaps across tables/IDs, or forged inserts without the Master Token / Seal SK fail closed.
 - **Optional Full-Row Encryption (`--encrypt-db`):** Encrypts `_ailanm_records.data` at rest using `XChaCha20-Poly1305` (`◈ENC1:`) with AAD `ailanm_enc1\0{table}\0{id}` and domain-separated key `AILanm::DbRowEnc::v1`. Protects against stolen DB files, snapshots, and read-only SQL exposure.

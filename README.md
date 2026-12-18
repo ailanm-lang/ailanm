@@ -42,9 +42,9 @@ Every modern web stack forces an uncomfortable trade-off:
 
 **AILanm flips the entire security model upside down:**
 
-1. **Human-Readable `.ail` & Machine-Exact `◈IR1`:** Human engineering teams and AI agents can author clean, auditable `.ail` source with **compile-time security enforcement** (mandatory trust `zone`s, auto-`◈VAULT1` PII sealing, `ephemeral` anti-leak checks, and `secret` Argon2id enforcement) — or emit `◈IR1` opcodes directly (`⌘01`–`⌘94`).
+1. **Human-Readable `.ail` & Machine-Exact `◈IR1`:** Human engineering teams and AI agents can author clean, modular `.ail` projects (`import "routes/admin.ail"`) with **compile-time security enforcement** (mandatory trust `zone`s, traversal/symlink-safe imports, auto-`◈VAULT1` PII sealing, `ephemeral` anti-leak checks, and `secret` Argon2id enforcement) — or emit `◈IR1` opcodes directly (`⌘01`–`⌘94`).
 2. **Blind-Seal Without Secrets (`◈AIW2`):** Give your AI agent or CI pipeline **only a public key (`ailanm_spk_...`)**. It can compile, shuffle opcodes, and seal production builds endlessly — without ever being able to unseal them.
-3. **Zero-Leak Runtime & Offline-Only PII (`◈VAULT1`):** `ailanm serve` unseals the Braille artifact into RAM, **immediately overwrites (`0x00`) the secret key before opening a socket**, stores sensitive DB fields encrypted offline-only (`◈VAULT1`), and rolls out updates with **zero `502`s and zero user logouts**.
+3. **Zero-Leak Runtime & Tamper-Proof Database:** `ailanm serve` unseals the Braille artifact into RAM, **immediately overwrites (`0x00`) the secret key before opening a socket**, authenticates every DB row with keyed `BLAKE3` (`row_mac`, default ON) plus optional full-row `XChaCha20-Poly1305` encryption (`--encrypt-db`) and offline-only `◈VAULT1` PII, and rolls out updates with **zero `502`s and zero user logouts**.
 
 ---
 
@@ -93,7 +93,8 @@ zone public -> POST "/api/register" {
 | **Tamper Resistance** | Partial file reads still expose code | **AONT (`BLAKE3`) + `XChaCha20-Poly1305`** (with KDF public-key binding + AEAD AAD) |
 | **AI / CI Secret Exposure** | Needs `.env` / deploy secrets | **Blind-Seal (`ailanm_spk_...`)** — AI & CI never see secret keys |
 | **Runtime Key Hygiene** | Secrets stay in `process.env` | **RAM-only unseal + immediate `0x00` zeroize** before `bind()` |
-| **Database PII** | Readable if DB/backup is dumped | **`◈VAULT1`** (`X25519` offline-only decrypt) + `⌘4B` keyed blind index |
+| **Database Integrity & Encryption** | Raw SQL edits change roles/prices; dumps expose plaintext | **Keyed `BLAKE3` `row_mac`** (fail-closed, default ON), optional **`--encrypt-db`** (`XChaCha20-Poly1305` full-row), **`_ailanm_audit` hash chain**, and **`◈VAULT1`** (`X25519` offline-only PII) + `⌘4B` blind index |
+| **Transactions & Scale** | Raw SQL transactions + external Redis for WS clusters | **Structured `tx { ... }` (`⌘58`)** with auto-`ROLLBACK` (zero raw SQL) + **encrypted PostgreSQL `LISTEN/NOTIFY` WebSocket bus** (zero Redis) |
 | **Zero-Downtime Updates** | Needs PM2 / Docker / K8s gymnastics | **Built-in `SO_REUSEPORT` + PID handover** (zero `502`, zero logouts) |
 | **Security Defaults** | Opt-in middleware you have to wire | **ON by default:** CSP `nonce`, HSTS, session-bound CSRF, Same-Origin, Argon2id, SSRF pin |
 
@@ -121,7 +122,7 @@ irm https://raw.githubusercontent.com/ailanm-lang/ailanm/main/install.ps1 | iex
 cargo install --git https://github.com/ailanm-lang/ailanm --locked
 ```
 
-> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.2.0` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
+> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.3.0` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
 
 </details>
 
@@ -167,8 +168,14 @@ Pair it with [`AI_SKILL.md`](AI_SKILL.md) and [`docs/AI_REFERENCE.md`](docs/AI_R
 ## Zero-Downtime Operations & Key Rotation
 
 ```bash
-# Recover human-readable .ail source strictly offline with your owner key
-ailanm unseal -i app.aiw --ail
+# Recover human-readable .ail source (or restore the full multi-file folder tree) offline
+ailanm unseal -i app.aiw --ail --out-dir ./recovered_src
+
+# Sign existing DB rows with keyed BLAKE3 row_mac (add --encrypt-db for full-row XChaCha20-Poly1305)
+ailanm sign-db --db data.db --encrypt-db
+
+# Serve with full-row DB encryption at rest (row_mac is always ON by default)
+ailanm serve app.aiw --addr 127.0.0.1:8080 --db data.db --encrypt-db --daemon
 
 # Decrypt ◈VAULT1 database fields strictly offline on your own machine
 ailanm vault-open --data "◈VAULT1:..."
@@ -197,9 +204,9 @@ AILanm works out of the box on any server — the level of active-RAM protection
 
 ## Core Capabilities
 
-- **Full-Stack Web & APIs:** `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, user-defined functions (`⌘18`), `If/Else`, `ForEach`, `WhileLoop`, Int + Float math, JSON parsing/serialization, and SEO/GEO `<head>` injection (`⌘2M` + `⌘94`).
-- **Realtime & Background Jobs:** Room-isolated WebSockets (`⌘15` with `64 KB` cap, `60 msgs / 10s` limit, `60s` idle ping), Server-Sent Events (`⌘91`), and periodic Cron jobs (`⌘19`).
-- **Storage & Media:** SQLite WAL (`BEGIN IMMEDIATE` writes + concurrent read-only pool, default 8) or PostgreSQL (`JSONB` + GIN index, `rustls` TLS + configurable `PgPool`, default 32), static `/assets/` with pre-compressed `.br`/`.gz` sidecars, `immutable` caching for versioned/hashed assets, `ETag` (`304`), `206 Range` streaming, and sandboxed `/uploads/` + secure downloads (`⌘29`).
+- **Full-Stack Web, Modules & APIs:** Multi-file `.ail` `import` with compile-time traversal/symlink/cycle blocking (`[E004]`) and `--out-dir` recovery (or `--strip-paths`), `GET`/`POST`/`PUT`/`DELETE`/`PATCH`, user-defined functions (`⌘18`), `If/Else`, `ForEach`, `WhileLoop`, Int + Float math, JSON parsing/serialization, and SEO/GEO `<head>` injection (`⌘2M` + `⌘94`).
+- **Realtime & Multi-Node Scale:** Room-isolated WebSockets (`⌘15` with `64 KB` cap, `60 msgs / 10s` limit, `60s` idle ping) with zero-Redis **encrypted PostgreSQL `LISTEN/NOTIFY` pub/sub (`◈WS1:`)**, Server-Sent Events (`⌘91`), and periodic Cron jobs (`⌘19`).
+- **Zero-Trust Storage & Media:** SQLite WAL (`BEGIN IMMEDIATE` writes + concurrent read-only pool, default 8) or PostgreSQL (`JSONB` + GIN index, `rustls` TLS + configurable `PgPool`, default 32), structured ACID **`tx { ... }` (`⌘58`)** transactions with auto-`ROLLBACK`, default-ON keyed `BLAKE3` **`row_mac`**, optional **`--encrypt-db`** (`XChaCha20-Poly1305` `◈ENC1:`), chained `_ailanm_audit` logs, static `/assets/` with pre-compressed `.br`/`.gz` sidecars, `immutable` caching, `ETag` (`304`), `206 Range` streaming, and sandboxed `/uploads/` + secure downloads (`⌘29`).
 - **Auth, Comms & Bridges:** Argon2id passwords, `subtle` constant-time checks, 16-shard IP rate limiter, session-bound CSRF, keyed BLAKE3 6-digit OTP (`⌘47`/`⌘48`), HMAC-SHA256 webhook verification (`⌘49`), outbound HTTPS (`⌘71` with DNS-pinned SSRF protection), native TLS SMTP (`⌘72`), and concurrency-gated one-shot or persistent NDJSON worker-pool bridges (`⌘70`).
 
 ---
@@ -226,10 +233,3 @@ Dual-licensed under either of:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 
 at your option.
-
-## What's New in v0.3.0
-
-- **Zero-Trust DB Integrity & Encryption:** Default-ON keyed `BLAKE3` `row_mac` (blocks out-of-band DB tampering), optional `--encrypt-db` (`XChaCha20-Poly1305` full-row encryption), tamper-evident `_ailanm_audit` hash chain, and `ailanm sign-db` migration CLI.
-- **Multi-File `.ail` Modules:** Top-level `import "routes/admin.ail"` with compile-time traversal/symlink/cycle blocking (`[E004]`), plus `ailanm unseal --ail --out-dir ./src` folder recovery (and `ailanm seal --strip-paths`).
-- **Atomic `tx { ... }` (`⌘58`):** Parameterized ACID database transactions with automatic `ROLLBACK` on error or `HTTP >= 400`.
-- **Encrypted Multi-Node WebSockets:** Zero-Redis horizontal scaling over PostgreSQL `LISTEN/NOTIFY` with `XChaCha20-Poly1305` payloads.

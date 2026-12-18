@@ -44,7 +44,7 @@ Before encryption, the compiled payload undergoes an **All-Or-Nothing Transform 
 - **Database Backends:** Single-node **SQLite (WAL + `BEGIN IMMEDIATE` writer + concurrent read-only pool, default 8 via `AILANM_SQLITE_READ_POOL_MAX`)** or multi-node **PostgreSQL** (`JSONB` + GIN index, default `rustls` TLS via `webpki-roots`, and a configurable `PgPool`, default 32 via `AILANM_PG_POOL_MAX`).
 - **High-Concurrency Runtime:** 16-shard FNV-1a IP rate limiter, concurrency-gated `⌘70` bridges with optional persistent NDJSON worker pools (`max_requests` auto-recycling), and zero-BREACH pre-compressed `.br`/`.gz` sidecar serving + `immutable` caching for versioned `/assets/`.
 
-## v0.3.0 Cryptographic Key Hierarchy & Multi-Node Scale
+## Cryptographic Key Hierarchy & Multi-Node Scale
 
 From the persistent DB-wrapped `session_key_v1`, `AuthEngine` derives four domain-separated 256-bit keys via keyed `BLAKE3`:
 - `AILanm::DbRowMac::v1` → `_ailanm_records.row_mac` (fail-closed row integrity)

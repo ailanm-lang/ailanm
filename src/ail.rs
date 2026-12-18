@@ -2737,7 +2737,7 @@ pub fn write_ail_files_safe(
 pub fn print_ail_spec() -> &'static str {
     r#"=== AILanm (.ail) Human-Readable Zero-Trust Language Specification ===
 Pipeline:  app.ail (Human + AI auditable) -> ailanm compile -> â—ˆIR1 -> ailanm seal -> app.aiw (â—ˆAIW2)
-Decompile: ailanm compile -i app.ir1 --ail -o app.ail  |  ailanm unseal -i app.aiw --ail
+Decompile: ailanm compile -i app.ir1 --ail -o app.ail  |  ailanm unseal -i app.aiw --ail [--out-dir ./src]
 All CLI commands (`check`, `test`, `seal`, `compile`) auto-detect `.ail` and `â—ˆIR1`.
 
 1. Top-Level Declarations:
@@ -2761,6 +2761,7 @@ All CLI commands (`check`, `test`, `seal`, `compile`) auto-detect `.ail` and `â—
                       `text`, `h1..h3`, `title`, `msg`, `html`, `raw`, `audit`, `header`, `sse`, `ws.*`.
   [E201] Trust Zone:  Every route must explicitly declare `zone public|member|admin|role(...)`.
                       Non-public zones automatically wrap the route body in fail-closed 401/403 guards.
+  [E004] Import Guard: `import` blocks `..`, absolute paths, symlinks escaping root, cycles, depth > 16, > 64 files.
   [E305] Secret Hash: `secret` vault fields and `ephemeral` values cannot be stored unhashed.
 
 3. Statements:
@@ -2771,6 +2772,7 @@ All CLI commands (`check`, `test`, `seal`, `compile`) auto-detect `.ail` and `â—
   let rows = db.select("tbl", { ... })            Query DB (supports _search, _limit, _offset, _asc)
   let n = db.count("tbl", { ... })                Count matching rows
   db.insert "tbl", { ... }  |  db.update "tbl", <filter>, <updates>  |  db.delete "tbl", <filter>
+  tx { ... }                                      Atomic DB transaction (auto-ROLLBACK on error or HTTP >= 400)
   call <fn>(...)  |  let r = call <fn>(...)  |  return <expr>  |  push <arr>, <val>
   session.issue <uid>[, <role>]  |  session.clear  |  session.revoke_all <uid>
   audit <action>, <detail>

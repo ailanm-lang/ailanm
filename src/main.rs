@@ -193,7 +193,7 @@ enum Commands {
         token_env: Option<String>,
     },
     /// Unseal a .aiw file into RAM (zeroizing the Master Token immediately) and start the web server
-    #[command(after_help = "Tuning Environment Variables:\n  AILANM_SQLITE_READ_POOL_MAX   Concurrent SQLite WAL reader pool size (default: 8, range: 1..=64)\n  AILANM_PG_POOL_MAX            PostgreSQL PgPool max connections (default: 32, range: 4..=256)\n  AILANM_BRIDGE_MAX_CONCURRENT  Max concurrent ⌘70 bridge executions (default: 16, range: 1..=128)\n\nExamples:\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --db data.db --daemon\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --pg \"postgres://user:pass@host:5432/db?sslmode=require\" --trust-proxy")]
+    #[command(after_help = "Tuning Environment Variables:\n  AILANM_SQLITE_READ_POOL_MAX   Concurrent SQLite WAL reader pool size (default: 8, range: 1..=64)\n  AILANM_PG_POOL_MAX            PostgreSQL PgPool max connections (default: 32, range: 4..=256)\n  AILANM_BRIDGE_MAX_CONCURRENT  Max concurrent ⌘70 bridge executions (default: 16, range: 1..=128)\n\nExamples:\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --db data.db --encrypt-db --daemon\n  ailanm serve app.aiw --addr 127.0.0.1:8093 --pg \"postgres://user:pass@host:5432/db?sslmode=require\" --trust-proxy")]
     Serve {
         /// Sealed .aiw application file
         input: PathBuf,
