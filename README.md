@@ -28,7 +28,7 @@
   <a href="#documentation">Docs</a>
 </p>
 
-<sub>Zero <code>unsafe</code> Rust · Single static binary · Memory zeroized (<code>0x00</code>) before <code>bind()</code> · OS dump/swap hardening · Works standalone or behind Nginx, Caddy, Traefik &amp; Cloudflare Tunnel</sub>
+<sub>Human-readable <code>.ail</code> &amp; AI-exact <code>◈IR1</code> → Encrypted <code>◈AIW2</code> · Zero <code>unsafe</code> Rust · Single static binary · Memory zeroized (<code>0x00</code>) before <code>bind()</code> · Works standalone or behind Nginx, Caddy, Traefik &amp; Cloudflare Tunnel</sub>
 
 </div>
 
@@ -66,12 +66,29 @@ Human teams or AI agents write auditable `.ail` (or compact `◈IR1`) — and se
   Live Web App + SQLite WAL / Postgres JSONB + ◈VAULT1
 ```
 
+A real zero-PII registration route in `.ail` — the compiler **refuses to build** if you omit a trust `zone`, store an unhashed `secret`, or accidentally leak an `ephemeral` / `sealed` variable:
+
+```text
+vault users {
+  email:     sealed + blind   // Auto-wrapped in ◈VAULT1 + keyed blind index (⌘4B)
+  pass_hash: secret           // Compile error [E305] unless hashed with hash.argon2id()
+}
+
+zone public -> POST "/api/register" {
+  let pw: ephemeral = req.password
+  ensure len(pw) >= 12 else deny 400 "Password must be at least 12 characters"
+  commit users.put({ email: req.email, pass_hash: hash.argon2id(pw) })
+  emit { ok: true }           // emit { pw: pw } -> Compile Error [E104]: cannot leak ephemeral value!
+}
+```
+
 ---
 
 ## Why AILanm Is Different
 
 | Capability | Traditional Web Stack | AILanm Enterprise |
 | :--- | :--- | :--- |
+| **Compile-Time Guardrails** | Runtime bugs ship to prod (missing auth, PII leaks) | **Fail-closed `.ail` compiler:** mandatory `zone` (`[E201]`), anti-leak taint (`[E104]`), `secret` Argon2id (`[E305]`) |
 | **Source on Server** | Plaintext JS/Py/Go/templates on disk | **Encrypted `◈AIW2` Braille** + per-build Fisher-Yates shuffled opcodes |
 | **Tamper Resistance** | Partial file reads still expose code | **AONT (`BLAKE3`) + `XChaCha20-Poly1305`** (with KDF public-key binding + AEAD AAD) |
 | **AI / CI Secret Exposure** | Needs `.env` / deploy secrets | **Blind-Seal (`ailanm_spk_...`)** — AI & CI never see secret keys |
@@ -150,6 +167,9 @@ Pair it with [`AI_SKILL.md`](AI_SKILL.md) and [`docs/AI_REFERENCE.md`](docs/AI_R
 ## Zero-Downtime Operations & Key Rotation
 
 ```bash
+# Recover human-readable .ail source strictly offline with your owner key
+ailanm unseal -i app.aiw --ail
+
 # Decrypt ◈VAULT1 database fields strictly offline on your own machine
 ailanm vault-open --data "◈VAULT1:..."
 
