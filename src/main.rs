@@ -297,6 +297,46 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
         token_env: Option<String>,
     },
+    /// Verify DB row_mac integrity and _ailanm_audit chain_mac (and optionally decrypt audit details)
+    VerifyDb {
+        /// SQLite WAL database file path
+        #[arg(long, default_value = "ailanm_data.db")]
+        db: PathBuf,
+        /// Optional PostgreSQL DSN (overrides --db)
+        #[arg(long)]
+        pg: Option<String>,
+        /// Decrypt and print _ailanm_audit entries (requires Master Token / Seal SK)
+        #[arg(long, default_value_t = false)]
+        decrypt_audit: bool,
+        /// Read Master Token / Seal SK from stdin
+        #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+        token_stdin: bool,
+        /// Read Master Token / Seal SK from a file
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+        token_file: Option<PathBuf>,
+        /// Read Master Token / Seal SK from an environment variable name
+        #[arg(long, conflicts_with_all = ["token_stdin", "token_file"])]
+        token_env: Option<String>,
+    },
+}
+
+fn write_file_0600(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn base_dir_for_input(input: &Option<PathBuf>) -> Option<PathBuf> {
@@ -818,7 +858,8 @@ fn run() -> Result<(), String> {
                 );
                 let sealed = crypto::seal_aiw_asymmetric(&compiled, &spk)
                     .map_err(|e| format!("[ERROR] {}", e))?;
-                fs::write(&output, sealed).map_err(|e| format!("[ERROR] Failed to write .aiw output: {}", e))?;
+                write_file_0600(&output, sealed.as_bytes())
+                    .map_err(|e| format!("[ERROR] Failed to write .aiw output: {}", e))?;
                 if json_out {
                     println!(
                         "{}",
@@ -874,7 +915,8 @@ fn run() -> Result<(), String> {
             );
 
             let sealed = crypto::seal_aiw(&compiled, &token).map_err(|e| format!("[ERROR] {}", e))?;
-            fs::write(&output, sealed).map_err(|e| format!("[ERROR] Failed to write .aiw output: {}", e))?;
+            write_file_0600(&output, sealed.as_bytes())
+                .map_err(|e| format!("[ERROR] Failed to write .aiw output: {}", e))?;
             if json_out {
                 println!(
                     "{}",
@@ -1019,7 +1061,7 @@ fn run() -> Result<(), String> {
                 p.push(format!(".{}.tmp", std::process::id()));
                 PathBuf::from(p)
             };
-            fs::write(&tmp_out, sealed)
+            write_file_0600(&tmp_out, sealed.as_bytes())
                 .map_err(|e| format!("[ERROR] Failed to write temp .aiw: {}", e))?;
 
             let mut rewrapped_pg = false;
@@ -1404,6 +1446,87 @@ fn run() -> Result<(), String> {
                     "[OK] Signed {} record(s) (keyed BLAKE3 row_mac) and chained {} audit row(s).",
                     rows_signed, audit_chained
                 );
+            }
+        }
+        Commands::VerifyDb {
+            db,
+            pg,
+            decrypt_audit,
+            token_stdin,
+            token_file,
+            token_env,
+        } => {
+            let wrap_key = {
+                let token = read_secret_from_flags(
+                    token_stdin,
+                    &token_file,
+                    &token_env,
+                    "Enter 256-bit Master Token (or Seal SK): ",
+                )?;
+                crypto::derive_session_wrap_key(&token)
+                    .map_err(|e| format!("[ERROR] Invalid Master Token / Seal SK: {}", e))?
+            };
+            let database = match pg {
+                Some(ref dsn) => db::Database::open_postgres(dsn)
+                    .map_err(|e| format!("[ERROR] Failed to connect PostgreSQL: {}", e))?,
+                None => db::Database::open(&db)
+                    .map_err(|e| format!("[ERROR] Failed to open SQLite DB: {}", e))?,
+            };
+            let auth_engine = auth::AuthEngine::new_persistent(&wrap_key, database.clone())
+                .map_err(|e| format!("[ERROR] Failed to unwrap DB session key: {}", e))?;
+            drop(wrap_key);
+
+            let crypto_cfg = db::DbCryptoConfig {
+                mac_key: auth_engine.derive_db_mac_key(),
+                enc_key: auth_engine.derive_db_enc_key(),
+                audit_key: auth_engine.derive_audit_chain_key(),
+                encrypt_rows: true,
+                allow_unsigned: false,
+            };
+            let database = database.with_crypto(crypto_cfg);
+            let db::VerifyDbReport {
+                records_ok,
+                audits_ok,
+                audit_rows,
+            } = database
+                .verify_db(decrypt_audit)
+                .map_err(|e| format!("[ERROR] DB verification failed: {}", e))?;
+            if json_out {
+                let audits_json: Vec<_> = if decrypt_audit {
+                    audit_rows
+                        .into_iter()
+                        .map(|(id, ts, actor, action, detail)| {
+                            serde_json::json!({
+                                "id": id,
+                                "ts": ts,
+                                "actor": actor,
+                                "action": action,
+                                "detail": detail,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "records_verified": records_ok,
+                        "audit_verified": audits_ok,
+                        "audit_entries": audits_json,
+                    })
+                );
+            } else {
+                println!(
+                    "[OK] Verified {} record(s) (row_mac + ◈ENC1) and {} audit row(s) (chain_mac).",
+                    records_ok, audits_ok
+                );
+                if decrypt_audit {
+                    for (id, ts, actor, action, detail) in audit_rows {
+                        println!("  [{}] ts={} actor={} action={} detail={}", id, ts, actor, action, detail);
+                    }
+                }
             }
         }
     }

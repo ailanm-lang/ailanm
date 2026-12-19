@@ -493,6 +493,39 @@ fn encrypt_audit_detail(
     Ok(format!("{}{}", DB_ENC_PREFIX, hex::encode(&*raw)))
 }
 
+fn decrypt_audit_detail(
+    enc_key: &[u8; 32],
+    ts: i64,
+    action: &str,
+    stored: &str,
+) -> Result<String, String> {
+    let Some(hex_body) = stored.strip_prefix(DB_ENC_PREFIX) else {
+        return Ok(stored.to_string());
+    };
+    let raw = Zeroizing::new(
+        hex::decode(hex_body).map_err(|_| "Corrupt ◈ENC1 audit hex payload".to_string())?,
+    );
+    if raw.len() <= 24 {
+        return Err("Truncated ◈ENC1 audit payload".to_string());
+    }
+    let (nonce_bytes, ct) = raw.split_at(24);
+    let cipher = XChaCha20Poly1305::new(enc_key.into());
+    let aad = format!("ailanm_audit1\0{}\0{}", ts, action);
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "◈ENC1 audit decryption/auth failed (tampered or wrong key)".to_string())?,
+    );
+    String::from_utf8(pt.to_vec())
+        .map_err(|_| "Decrypted ◈ENC1 audit detail is not valid UTF-8".to_string())
+}
+
 fn compute_audit_chain_mac(
     audit_key: &[u8; 32],
     prev_mac: &str,
@@ -789,6 +822,14 @@ pub fn valid_ident(s: &str) -> bool {
         }
         _ => false,
     }
+}
+
+pub type AuditLogEntry = (i64, i64, String, String, String);
+
+pub struct VerifyDbReport {
+    pub records_ok: usize,
+    pub audits_ok: usize,
+    pub audit_rows: Vec<AuditLogEntry>,
 }
 
 impl Database {
@@ -1249,7 +1290,7 @@ impl Database {
 
                 while let Some(row) = rows.next().map_err(|e| format!("DB row error: {}", e))? {
                     let id: i64 = row.get(0).map_err(|e| e.to_string())?;
-                    let data_str: String = row.get(1).map_err(|e| e.to_string())?;
+                    let data_str: Zeroizing<String> = Zeroizing::new(row.get(1).map_err(|e| e.to_string())?);
                     let created_at: i64 = row.get(2).map_err(|e| e.to_string())?;
                     let row_mac: String = row.get(3).unwrap_or_default();
                     if let Ok(stored_val) = serde_json::from_str::<Value>(&data_str) {
@@ -1265,18 +1306,22 @@ impl Database {
                         obj.insert("id".to_string(), Value::from(id));
                         obj.entry("created_at".to_string())
                             .or_insert_with(|| Value::from(created_at));
-                        if matches_filter(&obj, filter) {
-                            if let Some(ref q) = search_q {
-                                if !obj.values().any(|v| v.to_string().to_lowercase().contains(q)) {
-                                    continue;
-                                }
+                        let matched = matches_filter(&obj, filter)
+                            && match search_q {
+                                Some(ref q) => obj.values().any(|v| v.to_string().to_lowercase().contains(q)),
+                                None => true,
+                            };
+                        if !matched {
+                            for (_, mut v) in obj {
+                                zeroize_json_value(&mut v);
                             }
-                            results.push(Value::Object(obj));
-                            if !push_sql_pag {
-                                if let Some(cap) = max_needed {
-                                    if results.len() >= cap {
-                                        break;
-                                    }
+                            continue;
+                        }
+                        results.push(Value::Object(obj));
+                        if !push_sql_pag {
+                            if let Some(cap) = max_needed {
+                                if results.len() >= cap {
+                                    break;
                                 }
                             }
                         }
@@ -1391,18 +1436,22 @@ impl Database {
                         obj.insert("id".to_string(), Value::from(id));
                         obj.entry("created_at".to_string())
                             .or_insert_with(|| Value::from(created_at));
-                        if matches_filter(&obj, filter) {
-                            if let Some(ref q) = search_q {
-                                if !obj.values().any(|v| v.to_string().to_lowercase().contains(q)) {
-                                    continue;
-                                }
+                        let matched = matches_filter(&obj, filter)
+                            && match search_q {
+                                Some(ref q) => obj.values().any(|v| v.to_string().to_lowercase().contains(q)),
+                                None => true,
+                            };
+                        if !matched {
+                            for (_, mut v) in obj {
+                                zeroize_json_value(&mut v);
                             }
-                            results.push(Value::Object(obj));
-                            if !push_pg_pag {
-                                if let Some(cap) = max_needed {
-                                    if results.len() >= cap {
-                                        break;
-                                    }
+                            continue;
+                        }
+                        results.push(Value::Object(obj));
+                        if !push_pg_pag {
+                            if let Some(cap) = max_needed {
+                                if results.len() >= cap {
+                                    break;
                                 }
                             }
                         }
@@ -1416,12 +1465,24 @@ impl Database {
 
         if offset > 0 {
             if offset >= results.len() {
+                for mut r in results {
+                    zeroize_json_value(&mut r);
+                }
                 return Ok(Vec::new());
             }
-            results = results.split_off(offset);
+            let kept = results.split_off(offset);
+            for mut dropped in results {
+                zeroize_json_value(&mut dropped);
+            }
+            results = kept;
         }
         if let Some(lim) = limit {
-            results.truncate(lim);
+            if results.len() > lim {
+                let tail = results.split_off(lim);
+                for mut dropped in tail {
+                    zeroize_json_value(&mut dropped);
+                }
+            }
         }
         Ok(results)
     }
@@ -2530,6 +2591,173 @@ impl Database {
         }
     }
 
+    pub fn verify_db(&self, decrypt_audit: bool) -> Result<VerifyDbReport, String> {
+        let cfg = self
+            .crypto
+            .as_ref()
+            .ok_or_else(|| "DB crypto key is not initialized".to_string())?;
+        let mut records_ok = 0usize;
+        let mut audits_ok = 0usize;
+        let mut audit_rows = Vec::new();
+
+        match &self.backend {
+            DbBackend::Sqlite(c) => {
+                let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                {
+                    let mut stmt = conn
+                        .prepare("SELECT id, tbl, data, row_mac FROM _ailanm_records ORDER BY id ASC")
+                        .map_err(|e| format!("DB prepare error: {}", e))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3).unwrap_or_default(),
+                            ))
+                        })
+                        .map_err(|e| format!("DB query error: {}", e))?;
+                    for row in rows {
+                        let (id, tbl, data_str, row_mac) =
+                            row.map_err(|e| format!("DB row error: {}", e))?;
+                        let stored_val: Value = serde_json::from_str(&data_str)
+                            .map_err(|e| format!("Corrupt JSON on tbl={} id={}: {}", tbl, id, e))?;
+                        let stored_canon = Zeroizing::new(canonical_json_string(&stored_val)?);
+                        if row_mac.is_empty() {
+                            return Err(format!("Unsigned record tbl={} id={}", tbl, id));
+                        }
+                        if !verify_row_mac(&cfg.mac_key, &tbl, id, &stored_canon, &row_mac) {
+                            return Err(format!("MAC mismatch on record tbl={} id={}", tbl, id));
+                        }
+                        if let Some(mut pt) =
+                            decrypt_row_envelope(&cfg.enc_key, &tbl, id, &stored_val)?
+                        {
+                            zeroize_json_value(&mut pt);
+                        }
+                        records_ok += 1;
+                    }
+                }
+                {
+                    let mut stmt = conn
+                        .prepare("SELECT id, ts, actor, action, detail, chain_mac FROM _ailanm_audit ORDER BY id ASC")
+                        .map_err(|e| format!("Audit prepare error: {}", e))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, String>(5).unwrap_or_default(),
+                            ))
+                        })
+                        .map_err(|e| format!("Audit query error: {}", e))?;
+                    let mut prev = "GENESIS".to_string();
+                    for row in rows {
+                        let (id, ts, actor, action, detail, cm) =
+                            row.map_err(|e| format!("Audit row error: {}", e))?;
+                        if cm.is_empty() {
+                            return Err(format!("Unchained audit row id={}", id));
+                        }
+                        let expected = compute_audit_chain_mac(
+                            &cfg.audit_key,
+                            &prev,
+                            ts,
+                            &actor,
+                            &action,
+                            &detail,
+                        );
+                        if !bool::from(expected.as_bytes().ct_eq(cm.as_bytes())) {
+                            return Err(format!("Audit chain_mac mismatch at id={}", id));
+                        }
+                        let out_detail = if decrypt_audit {
+                            decrypt_audit_detail(&cfg.enc_key, ts, &action, &detail)?
+                        } else {
+                            detail
+                        };
+                        audit_rows.push((id, ts, actor, action, out_detail));
+                        audits_ok += 1;
+                        prev = expected;
+                    }
+                }
+            }
+            DbBackend::Postgres(_) | DbBackend::PgTx(_) => {
+                self.backend.with_pg_conn(|pg, _| {
+                    let rows = pg
+                        .query(
+                            "SELECT id, tbl, data, row_mac FROM _ailanm_records ORDER BY id ASC",
+                            &[],
+                        )
+                        .map_err(|e| format!("Postgres query error: {}", e))?;
+                    for row in rows {
+                        let id: i64 = row.get(0);
+                        let tbl: String = row.get(1);
+                        let stored_val: Value = row.get(2);
+                        let row_mac: String = row.get(3);
+                        let stored_canon = Zeroizing::new(canonical_json_string(&stored_val)?);
+                        if row_mac.is_empty() {
+                            return Err(format!("Unsigned record tbl={} id={}", tbl, id));
+                        }
+                        if !verify_row_mac(&cfg.mac_key, &tbl, id, &stored_canon, &row_mac) {
+                            return Err(format!("MAC mismatch on record tbl={} id={}", tbl, id));
+                        }
+                        if let Some(mut pt) =
+                            decrypt_row_envelope(&cfg.enc_key, &tbl, id, &stored_val)?
+                        {
+                            zeroize_json_value(&mut pt);
+                        }
+                        records_ok += 1;
+                    }
+
+                    let audits = pg
+                        .query(
+                            "SELECT id, ts, actor, action, detail, chain_mac FROM _ailanm_audit ORDER BY id ASC",
+                            &[],
+                        )
+                        .map_err(|e| format!("Postgres audit query error: {}", e))?;
+                    let mut prev = "GENESIS".to_string();
+                    for row in audits {
+                        let id: i64 = row.get(0);
+                        let ts: i64 = row.get(1);
+                        let actor: String = row.get(2);
+                        let action: String = row.get(3);
+                        let detail: String = row.get(4);
+                        let cm: String = row.get(5);
+                        if cm.is_empty() {
+                            return Err(format!("Unchained audit row id={}", id));
+                        }
+                        let expected = compute_audit_chain_mac(
+                            &cfg.audit_key,
+                            &prev,
+                            ts,
+                            &actor,
+                            &action,
+                            &detail,
+                        );
+                        if !bool::from(expected.as_bytes().ct_eq(cm.as_bytes())) {
+                            return Err(format!("Audit chain_mac mismatch at id={}", id));
+                        }
+                        let out_detail = if decrypt_audit {
+                            decrypt_audit_detail(&cfg.enc_key, ts, &action, &detail)?
+                        } else {
+                            detail
+                        };
+                        audit_rows.push((id, ts, actor, action, out_detail));
+                        audits_ok += 1;
+                        prev = expected;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(VerifyDbReport {
+            records_ok,
+            audits_ok,
+            audit_rows,
+        })
+    }
+
     pub fn kv_get(&self, key: &str) -> Result<Option<String>, String> {
         match &self.backend {
             DbBackend::Sqlite(c) => c.with_read(|conn| {
@@ -3062,6 +3290,14 @@ mod tests {
         });
         let (_, _, chained2) = upgraded.sign_db(true).unwrap();
         assert_eq!(chained2, 1);
+        let VerifyDbReport {
+            records_ok: rec_ok,
+            audits_ok: aud_ok,
+            audit_rows: aud_rows,
+        } = upgraded.verify_db(true).unwrap();
+        assert_eq!(rec_ok, 0);
+        assert_eq!(aud_ok, 1);
+        assert_eq!(aud_rows[0].4, "uid=1 role=admin");
         if let DbBackend::Sqlite(ref pool) = upgraded.backend {
             let conn = pool.writer.lock().unwrap();
             let detail: String = conn

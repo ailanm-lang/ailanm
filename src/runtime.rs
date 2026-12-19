@@ -1221,26 +1221,41 @@ impl<'a> ExecCtx<'a> {
             Expr::Float(f) => Ok(serde_json::json!(*f)),
             Expr::Reg(r) => Ok(self.regs.get(r).cloned().unwrap_or(Value::Null)),
             Expr::RegField(r, path) => {
-                let mut cur = self.regs.get(r).cloned().unwrap_or(Value::Null);
+                let mut cur_ref = self.regs.get(r);
+                let mut computed_len: Option<i64> = None;
                 for field in path {
+                    if let Some(len_val) = computed_len {
+                        let _ = len_val;
+                        cur_ref = None;
+                        computed_len = None;
+                        break;
+                    }
+                    let Some(cur) = cur_ref else {
+                        break;
+                    };
                     if field == "length" {
-                        cur = match &cur {
-                            Value::Array(arr) => Value::from(arr.len() as i64),
-                            Value::Object(map) => Value::from(map.len() as i64),
-                            Value::String(s) => Value::from(s.chars().count() as i64),
-                            _ => Value::from(0),
-                        };
+                        computed_len = Some(match cur {
+                            Value::Array(arr) => arr.len() as i64,
+                            Value::Object(map) => map.len() as i64,
+                            Value::String(s) => s.chars().count() as i64,
+                            _ => 0,
+                        });
+                        cur_ref = None;
                         continue;
                     }
-                    if let Value::Array(arr) = &cur {
+                    if let Value::Array(arr) = cur {
                         if let Ok(idx) = field.parse::<usize>() {
-                            cur = arr.get(idx).cloned().unwrap_or(Value::Null);
+                            cur_ref = arr.get(idx);
                             continue;
                         }
                     }
-                    cur = cur.get(field).cloned().unwrap_or(Value::Null);
+                    cur_ref = cur.get(field);
                 }
-                Ok(cur)
+                if let Some(n) = computed_len {
+                    Ok(Value::from(n))
+                } else {
+                    Ok(cur_ref.cloned().unwrap_or(Value::Null))
+                }
             }
             Expr::ReqField(name) => Ok(self
                 .params
@@ -1326,13 +1341,19 @@ impl<'a> ExecCtx<'a> {
                         Ok(Value::String(sealed))
                     }
                     0x40 => {
-                        let pw = Zeroizing::new(val_to_string(&self.eval_expr(req(0)?)?));
+                        let mut pw_val = self.eval_expr(req(0)?)?;
+                        let pw = Zeroizing::new(val_to_string(&pw_val));
+                        zeroize_json_value(&mut pw_val);
                         let h = AuthEngine::hash_password(&pw)?;
                         Ok(Value::String(h))
                     }
                     0x41 => {
-                        let pw = Zeroizing::new(val_to_string(&self.eval_expr(req(0)?)?));
-                        let hash = Zeroizing::new(val_to_string(&self.eval_expr(req(1)?)?));
+                        let mut pw_val = self.eval_expr(req(0)?)?;
+                        let mut hash_val = self.eval_expr(req(1)?)?;
+                        let pw = Zeroizing::new(val_to_string(&pw_val));
+                        let hash = Zeroizing::new(val_to_string(&hash_val));
+                        zeroize_json_value(&mut pw_val);
+                        zeroize_json_value(&mut hash_val);
                         Ok(Value::from(if AuthEngine::verify_password(&pw, &hash) {
                             1
                         } else {
@@ -1796,7 +1817,9 @@ impl<'a> ExecCtx<'a> {
             }
             Stmt::Assign(reg, e) => {
                 let val = self.eval_expr(e)?;
-                self.regs.insert(*reg, val);
+                if let Some(mut old) = self.regs.insert(*reg, val) {
+                    zeroize_json_value(&mut old);
+                }
             }
             Stmt::ArrayPush(reg, e) => {
                 const MAX_ARRAY_LEN: usize = 100_000;
@@ -1840,7 +1863,9 @@ impl<'a> ExecCtx<'a> {
                         return Err("ForEach exceeded safe 100,000-iteration limit".into());
                     }
                     for item in items {
-                        self.regs.insert(*item_reg, item);
+                        if let Some(mut old) = self.regs.insert(*item_reg, item) {
+                            zeroize_json_value(&mut old);
+                        }
                         self.exec_stmts(body)?;
                         if self.fn_return.is_some()
                             || self.redirect.is_some()
@@ -2897,11 +2922,13 @@ async fn handle_axum_request(
                 }
             }
             params.extend(path_params.clone());
-            let cookies = parse_cookies(&hdrs);
+            let mut cookies = parse_cookies(&hdrs);
             let sid_opt = cookies
-                .get("__Host-ailanm_sid")
-                .or_else(|| cookies.get("ailanm_sid"))
-                .cloned();
+                .remove("__Host-ailanm_sid")
+                .or_else(|| cookies.remove("ailanm_sid"));
+            for mut v in cookies.into_values() {
+                v.zeroize();
+            }
             let claims_opt = match sid_opt.clone() {
                 Some(sid) => {
                     let st_auth = Arc::clone(&state);
@@ -3096,11 +3123,13 @@ async fn handle_axum_request(
         body_bytes.zeroize();
     }
 
-    let cookies = parse_cookies(&hdrs);
+    let mut cookies = parse_cookies(&hdrs);
     let session_token = cookies
-        .get("__Host-ailanm_sid")
-        .or_else(|| cookies.get("ailanm_sid"))
-        .cloned();
+        .remove("__Host-ailanm_sid")
+        .or_else(|| cookies.remove("ailanm_sid"));
+    for mut v in cookies.into_values() {
+        v.zeroize();
+    }
     let claims_opt = match session_token.clone() {
         Some(sid) => {
             let st_auth = Arc::clone(&state);

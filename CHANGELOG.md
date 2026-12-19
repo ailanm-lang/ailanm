@@ -2,6 +2,16 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.3.2] — 2026-12-19
+
+### Zero-Clone `RegField` / Cookie Zeroization, `verify-db` CLI & `0o600` `.aiw` Outputs
+- **Zero-Clone `Expr::RegField` & Intermediate `Value` Zeroization (`src/runtime.rs`, `src/db.rs`):**
+  - Rewrote `Expr::RegField` traversal to walk `&Value` by reference rather than cloning parent arrays/objects at every path segment, eliminating leftover `$argon2id$` / `◈VAULT1:` / `bi_` heap clones after login and query expressions.
+  - Zeroized temporary `Value`s in `hash.argon2id` (`⌘40`), `hash.verify` (`⌘41`), `Stmt::Assign` / `Stmt::ForEach` register overwrites, and non-matching / paginated-out rows in `Database::select`.
+- **Cookie Map Zeroization (`src/runtime.rs`):** Zeroized parsed cookie map values in HTTP and WebSocket handlers immediately after extracting the session cookie.
+- **`ailanm verify-db` Subcommand (`src/main.rs`, `src/db.rs`):** Added `ailanm verify-db --db <PATH> [--pg <DSN>] [--decrypt-audit]` to verify `_ailanm_records.row_mac`, `◈ENC1:` decryption, and `_ailanm_audit.chain_mac` integrity (and optionally decrypt `_ailanm_audit.detail` entries).
+- **Restrictive `0o600` `.aiw` Output Modes (`src/main.rs`):** Enforced `0o600` Unix file permissions when writing sealed `.aiw` artifacts in `ailanm seal` and `ailanm rekey`.
+
 ## [v0.3.1] — 2026-12-19
 
 ### Ephemeral Memory Hygiene, Encrypted Audit Details & Restrictive File Modes

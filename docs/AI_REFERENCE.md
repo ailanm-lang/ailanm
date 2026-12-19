@@ -190,4 +190,4 @@ Every dynamic route response enforces HSTS preload, `X-Frame-Options: DENY`, `X-
 
 - **Multi-file `.ail`:** `import "relative/file.ail"` at top level (max depth 16, max 64 files; `[E004]` blocks traversal/symlinks/cycles).
 - **Atomic DB Transaction:** `.ail` `tx { ... }` compiles to `◈IR1` `⌘58{...}`. Automatically rolls back on error or `HTTP >= 400`.
-- **DB Security CLI:** `ailanm sign-db --db data.db [--encrypt-db]`, `ailanm serve app.aiw --encrypt-db`, `ailanm unseal -i app.aiw --ail --out-dir ./src`, `ailanm seal -i app.ail -o app.aiw --strip-paths`.
+- **DB Security CLI:** `ailanm sign-db --db data.db [--encrypt-db]`, `ailanm verify-db --db data.db [--decrypt-audit]`, `ailanm serve app.aiw --encrypt-db`, `ailanm unseal -i app.aiw --ail --out-dir ./src`, `ailanm seal -i app.ail -o app.aiw --strip-paths`.

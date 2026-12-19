@@ -134,6 +134,9 @@ ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 
   # Or sign AND encrypt all existing rows in-place with XChaCha20-Poly1305
   ailanm sign-db --db data.db --encrypt-db
+
+  # Verify row_mac + chain_mac integrity and decrypt _ailanm_audit.detail
+  ailanm verify-db --db data.db --decrypt-audit
   ```
   (For staged rollouts before migrating, `--allow-unsigned-db` temporarily accepts legacy unsigned rows.)
 
