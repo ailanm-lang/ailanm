@@ -14,10 +14,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/ailanm-lang/ailanm/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ailanm-lang/ailanm/ci.yml?branch=main&style=flat-square&label=CI&color=10B981" alt="CI"></a>
-  <a href="https://github.com/ailanm-lang/ailanm/releases/latest"><img src="https://img.shields.io/github/v/release/ailanm-lang/ailanm?style=flat-square&label=Release&color=38BDF8" alt="Latest Release"></a>
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-F59E0B?style=flat-square" alt="License: MIT OR Apache-2.0"></a>
-  <a href="https://ailanm.181883.xyz"><img src="https://img.shields.io/badge/Live%20Demo-ailanm.181883.xyz-10B981?style=flat-square" alt="Live Demo"></a>
+  <a href="https://github.com/ailanm-lang/ailanm/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ailanm-lang/ailanm/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI&labelColor=1E293B&color=10B981" alt="CI"></a>&nbsp;
+  <a href="https://github.com/ailanm-lang/ailanm/releases/latest"><img src="https://img.shields.io/github/v/release/ailanm-lang/ailanm?style=flat&logo=rust&logoColor=white&label=Release&labelColor=1E293B&color=0EA5E9" alt="Latest Release"></a>&nbsp;
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-D97706?style=flat&logo=opensourceinitiative&logoColor=white&labelColor=1E293B" alt="License: MIT OR Apache-2.0"></a>&nbsp;
+  <a href="https://ailanm.181883.xyz"><img src="https://img.shields.io/badge/Live%20Demo-ailanm.181883.xyz-059669?style=flat&logo=cloudflare&logoColor=white&labelColor=1E293B" alt="Live Demo"></a>
 </p>
 
 <p>
