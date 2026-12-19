@@ -13,7 +13,26 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+pub(crate) fn zeroize_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+        }
+        Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                zeroize_json_value(val);
+            }
+            map.clear();
+        }
+        _ => {}
+    }
+}
 
 const PG_POOL_DEFAULT_MAX: usize = 32;
 const SQLITE_READ_POOL_DEFAULT_MAX: usize = 8;
@@ -424,25 +443,54 @@ fn decrypt_row_envelope(
     let Some(hex_body) = enc_str.strip_prefix(DB_ENC_PREFIX) else {
         return Ok(None);
     };
-    let raw = hex::decode(hex_body).map_err(|_| "Corrupt ◈ENC1 hex payload".to_string())?;
+    let raw = Zeroizing::new(
+        hex::decode(hex_body).map_err(|_| "Corrupt ◈ENC1 hex payload".to_string())?,
+    );
     if raw.len() <= 24 {
         return Err("Truncated ◈ENC1 payload".to_string());
     }
     let (nonce_bytes, ct) = raw.split_at(24);
     let cipher = XChaCha20Poly1305::new(enc_key.into());
     let aad = format!("ailanm_enc1\0{}\0{}", table, id);
-    let pt = cipher
-        .decrypt(
-            XNonce::from_slice(nonce_bytes),
-            Payload {
-                msg: ct,
-                aad: aad.as_bytes(),
-            },
-        )
-        .map_err(|_| "◈ENC1 decryption/auth failed (tampered or wrong key)".to_string())?;
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "◈ENC1 decryption/auth failed (tampered or wrong key)".to_string())?,
+    );
     let val: Value = serde_json::from_slice(&pt)
         .map_err(|_| "Decrypted ◈ENC1 payload is not valid JSON".to_string())?;
     Ok(Some(val))
+}
+
+fn encrypt_audit_detail(
+    enc_key: &[u8; 32],
+    ts: i64,
+    action: &str,
+    detail: &str,
+) -> Result<String, String> {
+    let cipher = XChaCha20Poly1305::new(enc_key.into());
+    let mut nonce_bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = format!("ailanm_audit1\0{}\0{}", ts, action);
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: detail.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "Audit detail encryption failed".to_string())?;
+    let mut raw = Zeroizing::new(Vec::with_capacity(24 + ct.len()));
+    raw.extend_from_slice(&nonce_bytes);
+    raw.extend_from_slice(&ct);
+    Ok(format!("{}{}", DB_ENC_PREFIX, hex::encode(&*raw)))
 }
 
 fn compute_audit_chain_mac(
@@ -467,7 +515,7 @@ fn decode_verified_row(
     stored_mac: &str,
 ) -> Option<Map<String, Value>> {
     if let Some(cfg) = crypto {
-        let canon = canonical_json_string(&stored_val).ok()?;
+        let canon = Zeroizing::new(canonical_json_string(&stored_val).ok()?);
         if stored_mac.is_empty() {
             if !cfg.allow_unsigned {
                 eprintln!(
@@ -800,6 +848,17 @@ impl Database {
 
         let path_str = path_ref.to_string_lossy();
         let is_memory = path_ref == Path::new(":memory:") || path_str.starts_with("file::memory:");
+        #[cfg(unix)]
+        if !is_memory {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{}{}", path_str, suffix));
+                if sidecar.exists() {
+                    let _ = std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
         let readers = if is_memory {
             None
         } else {
@@ -986,10 +1045,9 @@ impl Database {
             return Err(format!("Invalid table identifier: {}", table));
         }
         let ts = now_secs();
-        let plain_val = Value::Object(fields);
-        let plain_canon = canonical_json_string(&plain_val)?;
-
-        match &self.backend {
+        let mut plain_val = Value::Object(fields);
+        let plain_canon = Zeroizing::new(canonical_json_string(&plain_val)?);
+        let res = match &self.backend {
             DbBackend::Sqlite(c) => {
                 let conn = c.lock().map_err(|_| "DB lock poisoned".to_string())?;
                 let in_outer = c.in_tx();
@@ -1006,7 +1064,7 @@ impl Database {
                     let initial_data = if self.crypto.as_ref().is_some_and(|cfg| cfg.encrypt_rows) {
                         "{}".to_string()
                     } else {
-                        plain_canon.clone()
+                        plain_canon.as_str().to_string()
                     };
                     conn.execute(
                         "INSERT INTO _ailanm_records (tbl, data, created_at, row_mac) VALUES (?1, ?2, ?3, '')",
@@ -1019,7 +1077,7 @@ impl Database {
                             let env = encrypt_row_envelope(&cfg.enc_key, table, id, &plain_canon)?;
                             canonical_json_string(&env)?
                         } else {
-                            plain_canon.clone()
+                            plain_canon.as_str().to_string()
                         };
                         let mac = compute_row_mac(&cfg.mac_key, table, id, &stored_str);
                         conn.execute(
@@ -1085,7 +1143,9 @@ impl Database {
                 }
                 Ok(id)
             }),
-        }
+        };
+        zeroize_json_value(&mut plain_val);
+        res
     }
 
     pub fn select(&self, table: &str, filter: &Map<String, Value>) -> Result<Vec<Value>, String> {
@@ -2143,6 +2203,16 @@ impl Database {
 
     pub fn log_audit(&self, actor: &str, action: &str, detail: &str) {
         let ts = now_secs();
+        let stored_detail: String = if let Some(ref cfg) = self.crypto {
+            if cfg.encrypt_rows {
+                encrypt_audit_detail(&cfg.enc_key, ts, action, detail)
+                    .unwrap_or_else(|_| detail.to_string())
+            } else {
+                detail.to_string()
+            }
+        } else {
+            detail.to_string()
+        };
         match &self.backend {
             DbBackend::Sqlite(c) => {
                 if let Ok(conn) = c.lock() {
@@ -2155,13 +2225,13 @@ impl Database {
                             )
                             .unwrap_or_else(|_| "GENESIS".to_string());
                         let prev_ref = if prev.is_empty() { "GENESIS" } else { &prev };
-                        compute_audit_chain_mac(&cfg.audit_key, prev_ref, ts, actor, action, detail)
+                        compute_audit_chain_mac(&cfg.audit_key, prev_ref, ts, actor, action, &stored_detail)
                     } else {
                         String::new()
                     };
                     if let Err(e) = conn.execute(
                         "INSERT INTO _ailanm_audit (ts, actor, action, detail, chain_mac) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![ts, actor, action, detail, chain_mac],
+                        params![ts, actor, action, stored_detail, chain_mac],
                     ) {
                         eprintln!("[AUDIT WARN] SQLite audit log failed: {}", e);
                     }
@@ -2180,13 +2250,13 @@ impl Database {
                             .map(|r| r.get::<_, String>(0))
                             .unwrap_or_else(|| "GENESIS".to_string());
                         let prev_ref = if prev.is_empty() { "GENESIS" } else { &prev };
-                        compute_audit_chain_mac(&cfg.audit_key, prev_ref, ts, actor, action, detail)
+                        compute_audit_chain_mac(&cfg.audit_key, prev_ref, ts, actor, action, &stored_detail)
                     } else {
                         String::new()
                     };
                     pg.execute(
                         "INSERT INTO _ailanm_audit (ts, actor, action, detail, chain_mac) VALUES ($1, $2, $3, $4, $5)",
-                        &[&ts, &actor, &action, &detail, &chain_mac],
+                        &[&ts, &actor, &action, &stored_detail, &chain_mac],
                     )
                     .map_err(|e| format!("Postgres audit log failed: {}", e))?;
                     Ok(())
@@ -2293,18 +2363,23 @@ impl Database {
                     };
                     let mut prev = "GENESIS".to_string();
                     for (id, ts, actor, action, detail, cm) in audits {
-                        let expected = compute_audit_chain_mac(
-                            &cfg.audit_key,
-                            &prev,
-                            ts,
-                            &actor,
-                            &action,
-                            &detail,
-                        );
                         if cm.is_empty() {
+                            let new_detail = if encrypt_rows && !detail.starts_with(DB_ENC_PREFIX) {
+                                encrypt_audit_detail(&cfg.enc_key, ts, &action, &detail)?
+                            } else {
+                                detail.clone()
+                            };
+                            let expected = compute_audit_chain_mac(
+                                &cfg.audit_key,
+                                &prev,
+                                ts,
+                                &actor,
+                                &action,
+                                &new_detail,
+                            );
                             conn.execute(
-                                "UPDATE _ailanm_audit SET chain_mac = ?1 WHERE id = ?2",
-                                params![expected, id],
+                                "UPDATE _ailanm_audit SET detail = ?1, chain_mac = ?2 WHERE id = ?3",
+                                params![new_detail, expected, id],
                             )
                             .map_err(|e| format!("Audit chain update error: {}", e))?;
                             audit_chained += 1;
@@ -2394,18 +2469,23 @@ impl Database {
                         let action: String = row.get(3);
                         let detail: String = row.get(4);
                         let cm: String = row.get(5);
-                        let expected = compute_audit_chain_mac(
-                            &cfg.audit_key,
-                            &prev,
-                            ts,
-                            &actor,
-                            &action,
-                            &detail,
-                        );
                         if cm.is_empty() {
+                            let new_detail = if encrypt_rows && !detail.starts_with(DB_ENC_PREFIX) {
+                                encrypt_audit_detail(&cfg.enc_key, ts, &action, &detail)?
+                            } else {
+                                detail.clone()
+                            };
+                            let expected = compute_audit_chain_mac(
+                                &cfg.audit_key,
+                                &prev,
+                                ts,
+                                &actor,
+                                &action,
+                                &new_detail,
+                            );
                             pg.execute(
-                                "UPDATE _ailanm_audit SET chain_mac = $1 WHERE id = $2",
-                                &[&expected, &id],
+                                "UPDATE _ailanm_audit SET detail = $1, chain_mac = $2 WHERE id = $3",
+                                &[&new_detail, &expected, &id],
                             )
                             .map_err(|e| format!("Postgres audit chain error: {}", e))?;
                             audit_chained += 1;
@@ -2915,6 +2995,31 @@ mod tests {
             assert!(raw.contains("◈ENC1:"), "expected ◈ENC1 envelope, got {}", raw);
             assert!(!raw.contains("SecretAlice"));
             assert!(!raw.contains("admin"));
+
+            let audit_detail: String = conn
+                .query_row("SELECT detail FROM _ailanm_audit LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                audit_detail.starts_with("◈ENC1:"),
+                "expected encrypted audit detail, got {}",
+                audit_detail
+            );
+            assert!(!audit_detail.contains("created"));
+        }
+
+        // New audit entry in encrypt_rows mode is encrypted immediately
+        secured.log_audit("1", "admin.login", "uid=1 role=admin");
+        if let DbBackend::Sqlite(ref pool) = secured.backend {
+            let conn = pool.writer.lock().unwrap();
+            let audit_detail: String = conn
+                .query_row(
+                    "SELECT detail FROM _ailanm_audit ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(audit_detail.starts_with("◈ENC1:"));
+            assert!(!audit_detail.contains("uid=1"));
         }
 
         // Verified select decrypts and filters cleanly

@@ -431,8 +431,10 @@ fn spawn_daemon_serve(
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let aiw = fs::read_to_string(input)
-        .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+    let aiw = Zeroizing::new(
+        fs::read_to_string(input)
+            .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?,
+    );
     let token = read_secret_from_flags(
         token_stdin,
         token_file,
@@ -442,6 +444,7 @@ fn spawn_daemon_serve(
     // Verify token immediately in parent before detaching so wrong keys fail fast.
     let _ = crypto::unseal_aiw_auto(&aiw, &token)
         .map_err(|e| format!("[ERROR] {}", e))?;
+    drop(aiw);
 
     let log_path = log_file.unwrap_or_else(|| input.with_extension("log"));
     let start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
@@ -897,10 +900,13 @@ fn run() -> Result<(), String> {
                 "Enter 256-bit Master Token (or Seal SK): ",
             )?;
 
-            let aiw = fs::read_to_string(&input)
-                .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+            let aiw = Zeroizing::new(
+                fs::read_to_string(&input)
+                    .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?,
+            );
             let pt = crypto::unseal_aiw_auto(&aiw, &token)
                 .map_err(|e| format!("[ERROR] {}", e))?;
+            drop(aiw);
             if ir1 || out_ail {
                 let build: ir::ShuffledBuild = serde_json::from_slice(&pt)
                     .map_err(|e| format!("[ERROR] Corrupt ShuffledBuild inside .aiw: {}", e))?;
@@ -973,19 +979,21 @@ fn run() -> Result<(), String> {
                 &token_env,
                 "Enter OLD Master Token (or Seal SK): ",
             )?;
-            let aiw = fs::read_to_string(&input)
-                .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+            let aiw = Zeroizing::new(
+                fs::read_to_string(&input)
+                    .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?,
+            );
             let pt = crypto::unseal_aiw_auto(&aiw, &old_tok)
                 .map_err(|e| format!("[ERROR] {}", e))?;
             let old_wrap = crypto::derive_session_wrap_key(&old_tok)
                 .map_err(|e| format!("[ERROR] Invalid old key: {}", e))?;
             drop(old_tok);
-
             let is_asym = aiw
                 .trim_start_matches('\u{feff}')
                 .trim_start()
                 .starts_with(crypto::AIW2_MAGIC)
                 || seal_pk.is_some();
+            drop(aiw);
             let (sealed, new_wrap_opt, new_pub_opt, new_sec_opt) = if let Some(ref spk) = seal_pk {
                 let s = crypto::seal_aiw_asymmetric(&pt, spk)
                     .map_err(|e| format!("[ERROR] {}", e))?;
@@ -1221,8 +1229,10 @@ fn run() -> Result<(), String> {
                     json_out,
                 );
             }
-            let aiw = fs::read_to_string(&input)
-                .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?;
+            let aiw = Zeroizing::new(
+                fs::read_to_string(&input)
+                    .map_err(|e| format!("[ERROR] Failed to read .aiw file: {}", e))?,
+            );
             let (unsealed, wrap_key) = {
                 let token = read_secret_from_flags(
                     token_stdin,
@@ -1243,6 +1253,7 @@ fn run() -> Result<(), String> {
                 (u, wk)
                 // `token` is zeroized and dropped right here before server starts!
             };
+            drop(aiw);
             println!("[OK] Unsealed {} into RAM. Secret key zeroized (0x00).", input.display());
 
             let build: ir::ShuffledBuild = serde_json::from_slice(&unsealed)

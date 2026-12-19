@@ -2,6 +2,16 @@
 
 All notable changes to **AILanm** are documented in this file.
 
+## [v0.3.1] — 2026-12-19
+
+### Ephemeral Memory Hygiene, Encrypted Audit Details & Restrictive File Modes
+- **Per-Request Heap Zeroization (`src/runtime.rs`, `src/auth.rs`, `src/db.rs`):**
+  - Implemented `Drop` on `ExecCtx` to zeroize (`0x00`) request `params`, `req_headers`, `regs` (including decrypted DB query rows and `pass_hash` strings), session fields, template/HTML/JSON response buffers, and `fn_return` immediately after each HTTP/WS handler completes.
+  - Derived `Zeroize` + `ZeroizeOnDrop` on `SessionClaims` and wrapped intermediate `issue_session_with_jti` / `verify_session` / `hash_password` / `decrypt_row_envelope` buffers in `Zeroizing`.
+- **Startup `.aiw` Buffer Cleanup (`src/main.rs`):** Wrapped `.aiw` file reads in `Zeroizing<String>` and dropped them immediately after `unseal_aiw_auto` completes.
+- **Encrypted `_ailanm_audit` Details (`src/db.rs`):** When `--encrypt-db` is active, `log_audit` and `sign_db(true)` now encrypt `_ailanm_audit.detail` with `XChaCha20-Poly1305` (`◈ENC1:`, AAD `ailanm_audit1\0<ts>\0<action>`) before computing `chain_mac`.
+- **Restrictive Unix File Modes (`src/db.rs`, `src/runtime.rs`):** Enforced `0o600` permissions on opened SQLite DB files (and `-wal`/`-shm` sidecars), temp/handover PID files, and uploaded files (`0o700` on `uploads` directory).
+
 ## [v0.3.0] — 2026-12-18
 
 ### Zero-Trust Database Security, Multi-File `.ail` Modules, Atomic `tx` & Multi-Node WebSockets

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const RATE_SHARDS: usize = 16;
 const RATE_SHARD_PRUNE_THRESHOLD: usize = 1_250;
@@ -45,7 +45,7 @@ pub struct AuthEngine {
     db: Option<Database>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SessionClaims {
     pub sub: String,
     pub role: String,
@@ -250,7 +250,9 @@ impl AuthEngine {
         let mut salt_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut salt_bytes);
         let salt = SaltString::encode_b64(&salt_bytes)
-            .map_err(|e| format!("Salt error: {}", e))?;
+            .map_err(|e| format!("Salt error: {}", e));
+        salt_bytes.zeroize();
+        let salt = salt?;
         let argon2 = Argon2::default();
         argon2
             .hash_password(password.as_bytes(), &salt)
@@ -294,10 +296,10 @@ impl AuthEngine {
             iat: now_ms,
             jti: jti.clone(),
         };
-        let payload = serde_json::to_vec(&claims).unwrap_or_default();
-        let payload_hex = hex::encode(&payload);
+        let payload = Zeroizing::new(serde_json::to_vec(&claims).unwrap_or_default());
+        let payload_hex = Zeroizing::new(hex::encode(&*payload));
         let mac = blake3::keyed_hash(&self.session_key, payload_hex.as_bytes());
-        (format!("{}.{}", payload_hex, mac.to_hex()), jti)
+        (format!("{}.{}", payload_hex.as_str(), mac.to_hex()), jti)
     }
 
     pub fn verify_session(&self, token: &str) -> Option<SessionClaims> {
@@ -306,7 +308,7 @@ impl AuthEngine {
         if !constant_time_eq(expected.to_hex().as_bytes(), sig_hex.as_bytes()) {
             return None;
         }
-        let raw = hex::decode(payload_hex).ok()?;
+        let raw = Zeroizing::new(hex::decode(payload_hex).ok()?);
         let claims: SessionClaims = serde_json::from_slice(&raw).ok()?;
         let now = now_secs();
         if now <= 0 || claims.exp <= now || claims.jti.is_empty() {

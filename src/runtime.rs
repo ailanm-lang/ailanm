@@ -29,7 +29,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
 };
 use tokio::sync::broadcast;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone)]
 pub struct RuntimeConfig {
@@ -1069,6 +1069,11 @@ fn persist_multipart_files(
     let mut saved_paths = Vec::new();
     if let Some(dir) = uploads_dir {
         let _ = fs::create_dir_all(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         // Deduplicate by field name (keep last) before touching disk to prevent orphan files.
         let mut dedup: HashMap<String, (String, Vec<u8>)> = HashMap::new();
         for (fname_field, orig_file, data) in files {
@@ -1084,7 +1089,20 @@ fn persist_multipart_files(
             OsRng.fill_bytes(&mut rnd);
             let saved_name = format!("{}.{}", hex::encode(rnd), ext);
             let saved_path = dir.join(&saved_name);
-            if fs::write(&saved_path, &data).is_ok() {
+            let write_ok = {
+                use std::io::Write;
+                let mut opts = fs::OpenOptions::new();
+                opts.create(true).write(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                opts.open(&saved_path)
+                    .and_then(|mut f| f.write_all(&data))
+                    .is_ok()
+            };
+            if write_ok {
                 out.insert(fname_field, format!("/uploads/{}", saved_name));
                 saved_paths.push(saved_path);
             }
@@ -1147,6 +1165,68 @@ struct ExecCtx<'a> {
     fn_return: Option<Value>,
     call_depth: usize,
     tx_db: Option<Database>,
+}
+
+fn zeroize_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+        }
+        Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                zeroize_json_value(val);
+            }
+            map.clear();
+        }
+        _ => {}
+    }
+}
+
+impl<'a> Drop for ExecCtx<'a> {
+    fn drop(&mut self) {
+        for v in self.params.values_mut() {
+            v.zeroize();
+        }
+        for v in self.req_headers.values_mut() {
+            v.zeroize();
+        }
+        self.session_user.zeroize();
+        self.session_role.zeroize();
+        self.session_jti.zeroize();
+        if let Some(ref mut tok) = self.session_token {
+            tok.zeroize();
+        }
+        for v in self.regs.values_mut() {
+            zeroize_json_value(v);
+        }
+        self.html_body.zeroize();
+        self.extra_head.zeroize();
+        self.extra_css.zeroize();
+        self.extra_js.zeroize();
+        if let Some(ref mut r) = self.redirect {
+            r.zeroize();
+        }
+        if let Some(ref mut jv) = self.json_resp {
+            zeroize_json_value(jv);
+        }
+        if let Some((ref mut m, ref mut b)) = self.raw_resp {
+            m.zeroize();
+            b.zeroize();
+        }
+        if let Some((_, ref mut msg)) = self.status_override {
+            msg.zeroize();
+        }
+        if let Some(ref mut c) = self.set_cookie {
+            c.zeroize();
+        }
+        if let Some(ref mut ret) = self.fn_return {
+            zeroize_json_value(ret);
+        }
+    }
 }
 
 impl<'a> ExecCtx<'a> {
@@ -1265,13 +1345,13 @@ impl<'a> ExecCtx<'a> {
                         Ok(Value::String(sealed))
                     }
                     0x40 => {
-                        let pw = val_to_string(&self.eval_expr(req(0)?)?);
+                        let pw = Zeroizing::new(val_to_string(&self.eval_expr(req(0)?)?));
                         let h = AuthEngine::hash_password(&pw)?;
                         Ok(Value::String(h))
                     }
                     0x41 => {
-                        let pw = val_to_string(&self.eval_expr(req(0)?)?);
-                        let hash = val_to_string(&self.eval_expr(req(1)?)?);
+                        let pw = Zeroizing::new(val_to_string(&self.eval_expr(req(0)?)?));
+                        let hash = Zeroizing::new(val_to_string(&self.eval_expr(req(1)?)?));
                         Ok(Value::from(if AuthEngine::verify_password(&pw, &hash) {
                             1
                         } else {
@@ -1876,41 +1956,41 @@ impl<'a> ExecCtx<'a> {
                 self.extra_head.push_str(&sub.extra_head);
                 self.extra_css.push_str(&sub.extra_css);
                 self.extra_js.push_str(&sub.extra_js);
-                self.html_lang = sub.html_lang;
-                self.html_dir = sub.html_dir;
+                self.html_lang = std::mem::take(&mut sub.html_lang);
+                self.html_dir = std::mem::take(&mut sub.html_dir);
                 self.layout = sub.layout;
-                self.title = sub.title;
-                self.extra_headers.extend(sub.extra_headers);
-                self.sse_events.extend(sub.sse_events);
-                self.ws_replies.extend(sub.ws_replies);
+                self.title = std::mem::take(&mut sub.title);
+                self.extra_headers.extend(std::mem::take(&mut sub.extra_headers));
+                self.sse_events.extend(std::mem::take(&mut sub.sse_events));
+                self.ws_replies.extend(std::mem::take(&mut sub.ws_replies));
                 if sub.redirect.is_some() {
-                    self.redirect = sub.redirect;
+                    self.redirect = sub.redirect.take();
                 }
                 if sub.json_resp.is_some() {
-                    self.json_resp = sub.json_resp;
+                    self.json_resp = sub.json_resp.take();
                 }
                 if sub.raw_resp.is_some() {
-                    self.raw_resp = sub.raw_resp;
+                    self.raw_resp = sub.raw_resp.take();
                 }
                 if sub.status_override.is_some() {
-                    self.status_override = sub.status_override;
+                    self.status_override = sub.status_override.take();
                 }
                 if sub.file_download.is_some() {
-                    self.file_download = sub.file_download;
+                    self.file_download = sub.file_download.take();
                 }
                 if sub.set_cookie.is_some() {
-                    self.set_cookie = sub.set_cookie;
-                    self.session_user = sub.session_user;
-                    self.session_role = sub.session_role;
-                    self.session_jti = sub.session_jti;
-                    self.session_token = sub.session_token;
+                    self.set_cookie = sub.set_cookie.take();
+                    self.session_user = std::mem::take(&mut sub.session_user);
+                    self.session_role = std::mem::take(&mut sub.session_role);
+                    self.session_jti = std::mem::take(&mut sub.session_jti);
+                    self.session_token = sub.session_token.take();
                 }
                 if sub.clear_site_data {
                     self.clear_site_data = true;
                 }
                 if let Some(r) = reg {
                     self.regs
-                        .insert(*r, sub.fn_return.unwrap_or(Value::Null));
+                        .insert(*r, sub.fn_return.take().unwrap_or(Value::Null));
                 }
             }
             Stmt::ReturnVal(e) => {
@@ -2679,7 +2759,7 @@ async fn handle_ws_socket(
                             if let Err(e) = ctx.exec_stmts(&rt.body) {
                                 eprintln!("[WS ERROR] {}: {}", rt.path, e);
                             }
-                            (ctx.ws_replies, ctx.json_resp)
+                            (std::mem::take(&mut ctx.ws_replies), ctx.json_resp.take())
                         }).await;
 
                         if let Ok((replies, json_opt)) = res {
@@ -2861,7 +2941,7 @@ async fn handle_axum_request(
             }
             let session_user = claims_opt.as_ref().map(|c| c.sub.clone()).unwrap_or_default();
             let session_role = claims_opt.as_ref().map(|c| c.role.clone()).unwrap_or_default();
-            let session_jti = claims_opt.map(|c| c.jti).unwrap_or_default();
+            let session_jti = claims_opt.as_ref().map(|c| c.jti.clone()).unwrap_or_default();
             let ws_session_token = if session_jti.is_empty() { None } else { sid_opt };
             let rt_clone = route.clone();
             let st_clone = Arc::clone(&state);
@@ -2974,8 +3054,8 @@ async fn handle_axum_request(
             return r;
         }
 
-        let body_bytes = match axum::body::to_bytes(req.into_body(), state.config.max_body_bytes).await {
-            Ok(b) => b,
+        let mut body_bytes = match axum::body::to_bytes(req.into_body(), state.config.max_body_bytes).await {
+            Ok(b) => b.to_vec(),
             Err(_) => {
                 let mut r = Response::builder()
                     .status(StatusCode::PAYLOAD_TOO_LARGE)
@@ -3000,8 +3080,9 @@ async fn handle_axum_request(
                 is_form_post = true;
             }
             if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&body_bytes) {
-                for (k, v) in obj {
+                for (k, mut v) in obj {
                     params.insert(k, val_to_string(&v));
+                    zeroize_json_value(&mut v);
                 }
             }
             if let Ok(raw_txt) = std::str::from_utf8(&body_bytes) {
@@ -3031,6 +3112,7 @@ async fn handle_axum_request(
                 params.insert(k.into_owned(), v.into_owned());
             }
         }
+        body_bytes.zeroize();
     }
 
     let cookies = parse_cookies(&hdrs);
@@ -3090,7 +3172,7 @@ async fn handle_axum_request(
 
         let session_user = claims_opt.as_ref().map(|c| c.sub.clone()).unwrap_or_default();
         let session_role = claims_opt.as_ref().map(|c| c.role.clone()).unwrap_or_default();
-        let session_jti = claims_opt.map(|c| c.jti).unwrap_or_default();
+        let session_jti = claims_opt.as_ref().map(|c| c.jti.clone()).unwrap_or_default();
         let mut ctx = ExecCtx {
             state: &st_exec,
             params,
@@ -3139,22 +3221,22 @@ async fn handle_axum_request(
             }
         }
         Ok::<_, String>((
-            ctx.title,
+            std::mem::take(&mut ctx.title),
             ctx.layout,
-            ctx.html_lang,
-            ctx.html_dir,
-            ctx.html_body,
-            ctx.extra_head,
-            ctx.extra_css,
-            ctx.extra_js,
-            ctx.extra_headers,
-            ctx.file_download,
-            ctx.sse_events,
-            ctx.redirect,
-            ctx.json_resp,
-            ctx.raw_resp,
-            ctx.status_override,
-            ctx.set_cookie,
+            std::mem::take(&mut ctx.html_lang),
+            std::mem::take(&mut ctx.html_dir),
+            std::mem::take(&mut ctx.html_body),
+            std::mem::take(&mut ctx.extra_head),
+            std::mem::take(&mut ctx.extra_css),
+            std::mem::take(&mut ctx.extra_js),
+            std::mem::take(&mut ctx.extra_headers),
+            ctx.file_download.take(),
+            std::mem::take(&mut ctx.sse_events),
+            ctx.redirect.take(),
+            ctx.json_resp.take(),
+            ctx.raw_resp.take(),
+            ctx.status_override.take(),
+            ctx.set_cookie.take(),
             ctx.clear_site_data,
         ))
     })
@@ -3287,10 +3369,12 @@ async fn handle_axum_request(
         r
     } else if let Some((code, msg)) = status_override {
         let st = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
-        if let Some(jv) = json_resp {
+        if let Some(mut jv) = json_resp {
+            let body_str = jv.to_string();
+            zeroize_json_value(&mut jv);
             let mut r = Response::builder()
                 .status(st)
-                .body(Body::from(jv.to_string()))
+                .body(Body::from(body_str))
                 .unwrap();
             add_hdr_resp(&mut r, "Content-Type", "application/json; charset=utf-8");
             apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
@@ -3326,10 +3410,12 @@ async fn handle_axum_request(
             add_hdr_resp(&mut r, "Content-Security-Policy", "default-src 'none'; sandbox");
         }
         r
-    } else if let Some(jv) = json_resp {
+    } else if let Some(mut jv) = json_resp {
+        let body_str = jv.to_string();
+        zeroize_json_value(&mut jv);
         let mut r = Response::builder()
             .status(StatusCode::OK)
-            .body(Body::from(jv.to_string()))
+            .body(Body::from(body_str))
             .unwrap();
         add_hdr_resp(&mut r, "Content-Type", "application/json; charset=utf-8");
         apply_common_security_headers(&mut r, None, true, is_https, &csp_allow, &cors_origin);
@@ -3447,8 +3533,19 @@ fn handover_pid_file(pid_path: &Path) -> Result<(), String> {
         }
     }
     let tmp_path = pid_path.with_extension(format!("tmp.{}", my_pid));
-    fs::write(&tmp_path, format!("{}\n", my_pid))
-        .map_err(|e| format!("Failed to write temp PID file {}: {}", tmp_path.display(), e))?;
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp_path)
+            .and_then(|mut f| f.write_all(format!("{}\n", my_pid).as_bytes()))
+            .map_err(|e| format!("Failed to write temp PID file {}: {}", tmp_path.display(), e))?;
+    }
     fs::rename(&tmp_path, pid_path)
         .map_err(|e| format!("Failed to update PID file {}: {}", pid_path.display(), e))?;
 
@@ -4059,7 +4156,7 @@ mod tests {
         tx_db: None,
             };
             ctx.exec_stmts(&state.app.routes[0].body).unwrap();
-            ctx.json_resp.unwrap().as_i64().unwrap()
+            ctx.json_resp.take().unwrap().as_i64().unwrap()
         };
         assert_eq!(eval_pw("Abc123!@"), 1);
         assert_eq!(eval_pw("abc123!@"), 0); // missing uppercase
