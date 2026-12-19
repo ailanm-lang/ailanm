@@ -123,7 +123,7 @@ ailanm rekey-vault --db data.db --new-pk ailanm_pk_...
 `ailanm serve` automatically enables **keyed BLAKE3 `row_mac`** on `_ailanm_records` and **keyed `chain_mac`** on `_ailanm_audit` (derived from your persistent wrapped `session_key_v1`):
 
 - **Default (Zero Config):** Every DB row is authenticated with a 256-bit keyed `BLAKE3` MAC (`table || id || canonical_json`). Any out-of-band SQLite/PostgreSQL edit (e.g., `UPDATE _ailanm_records SET data=...` to change `role`, `plan`, or `price`) is rejected fail-closed on read.
-- **Full-Row Encryption (`--encrypt-db`):** Encrypts every row's JSON payload at rest with `XChaCha20-Poly1305` (`◈ENC1:` with `table || id` AAD). Without your Master Token / Seal SK, raw DB dumps contain zero readable data.
+- **Full-Row Encryption (`--encrypt-db`):** Encrypts every row's JSON payload at rest (`_ailanm_records.data` with `table || id` AAD) and `_ailanm_audit.detail` (with `ailanm_audit1\0{ts}\0{action}` AAD) using `XChaCha20-Poly1305` (`◈ENC1:`). Without your Master Token / Seal SK, raw DB dumps contain zero readable data. SQLite DB files (`-wal`/`-shm`), PID files, and uploaded files are also automatically locked down to `0o600` (`0o700` on `uploads/`).
   ```bash
   ailanm serve app.aiw --db data.db --encrypt-db --daemon
   ```

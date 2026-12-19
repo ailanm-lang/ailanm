@@ -2205,8 +2205,13 @@ impl Database {
         let ts = now_secs();
         let stored_detail: String = if let Some(ref cfg) = self.crypto {
             if cfg.encrypt_rows {
-                encrypt_audit_detail(&cfg.enc_key, ts, action, detail)
-                    .unwrap_or_else(|_| detail.to_string())
+                match encrypt_audit_detail(&cfg.enc_key, ts, action, detail) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        eprintln!("[AUDIT WARN] Failed to encrypt audit detail: {}", e);
+                        "[enc-error]".to_string()
+                    }
+                }
             } else {
                 detail.to_string()
             }
@@ -2362,9 +2367,11 @@ impl Database {
                         collected
                     };
                     let mut prev = "GENESIS".to_string();
+                    let mut chain_dirty = false;
                     for (id, ts, actor, action, detail, cm) in audits {
-                        if cm.is_empty() {
-                            let new_detail = if encrypt_rows && !detail.starts_with(DB_ENC_PREFIX) {
+                        let needs_enc = encrypt_rows && !detail.starts_with(DB_ENC_PREFIX);
+                        if cm.is_empty() || needs_enc || chain_dirty {
+                            let new_detail = if needs_enc {
                                 encrypt_audit_detail(&cfg.enc_key, ts, &action, &detail)?
                             } else {
                                 detail.clone()
@@ -2377,12 +2384,15 @@ impl Database {
                                 &action,
                                 &new_detail,
                             );
-                            conn.execute(
-                                "UPDATE _ailanm_audit SET detail = ?1, chain_mac = ?2 WHERE id = ?3",
-                                params![new_detail, expected, id],
-                            )
-                            .map_err(|e| format!("Audit chain update error: {}", e))?;
-                            audit_chained += 1;
+                            if cm != expected || new_detail != detail {
+                                conn.execute(
+                                    "UPDATE _ailanm_audit SET detail = ?1, chain_mac = ?2 WHERE id = ?3",
+                                    params![new_detail, expected, id],
+                                )
+                                .map_err(|e| format!("Audit chain update error: {}", e))?;
+                                audit_chained += 1;
+                                chain_dirty = true;
+                            }
                             prev = expected;
                         } else {
                             prev = cm;
@@ -2462,6 +2472,7 @@ impl Database {
                         )
                         .map_err(|e| format!("Postgres audit query error: {}", e))?;
                     let mut prev = "GENESIS".to_string();
+                    let mut chain_dirty = false;
                     for row in audits {
                         let id: i64 = row.get(0);
                         let ts: i64 = row.get(1);
@@ -2469,8 +2480,9 @@ impl Database {
                         let action: String = row.get(3);
                         let detail: String = row.get(4);
                         let cm: String = row.get(5);
-                        if cm.is_empty() {
-                            let new_detail = if encrypt_rows && !detail.starts_with(DB_ENC_PREFIX) {
+                        let needs_enc = encrypt_rows && !detail.starts_with(DB_ENC_PREFIX);
+                        if cm.is_empty() || needs_enc || chain_dirty {
+                            let new_detail = if needs_enc {
                                 encrypt_audit_detail(&cfg.enc_key, ts, &action, &detail)?
                             } else {
                                 detail.clone()
@@ -2483,12 +2495,15 @@ impl Database {
                                 &action,
                                 &new_detail,
                             );
-                            pg.execute(
-                                "UPDATE _ailanm_audit SET detail = $1, chain_mac = $2 WHERE id = $3",
-                                &[&new_detail, &expected, &id],
-                            )
-                            .map_err(|e| format!("Postgres audit chain error: {}", e))?;
-                            audit_chained += 1;
+                            if cm != expected || new_detail != detail {
+                                pg.execute(
+                                    "UPDATE _ailanm_audit SET detail = $1, chain_mac = $2 WHERE id = $3",
+                                    &[&new_detail, &expected, &id],
+                                )
+                                .map_err(|e| format!("Postgres audit chain error: {}", e))?;
+                                audit_chained += 1;
+                                chain_dirty = true;
+                            }
                             prev = expected;
                         } else {
                             prev = cm;
@@ -3028,6 +3043,33 @@ mod tests {
         let rows = secured.select("users", &flt).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["name"], "SecretAlice");
+
+        // Pre-chained plaintext audit row (e.g. from v0.3.0 without --encrypt-db) is also encrypted & re-chained
+        let legacy_chained = Database::open(":memory:").unwrap().with_crypto(DbCryptoConfig {
+            mac_key: Zeroizing::new([0x44; 32]),
+            enc_key: Zeroizing::new([0x55; 32]),
+            audit_key: Zeroizing::new([0x66; 32]),
+            encrypt_rows: false,
+            allow_unsigned: false,
+        });
+        legacy_chained.log_audit("1", "v030.login", "uid=1 role=admin");
+        let upgraded = legacy_chained.with_crypto(DbCryptoConfig {
+            mac_key: Zeroizing::new([0x44; 32]),
+            enc_key: Zeroizing::new([0x55; 32]),
+            audit_key: Zeroizing::new([0x66; 32]),
+            encrypt_rows: true,
+            allow_unsigned: false,
+        });
+        let (_, _, chained2) = upgraded.sign_db(true).unwrap();
+        assert_eq!(chained2, 1);
+        if let DbBackend::Sqlite(ref pool) = upgraded.backend {
+            let conn = pool.writer.lock().unwrap();
+            let detail: String = conn
+                .query_row("SELECT detail FROM _ailanm_audit LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert!(detail.starts_with("◈ENC1:"));
+            assert!(!detail.contains("uid=1"));
+        }
     }
 
     #[test]

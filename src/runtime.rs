@@ -1,7 +1,7 @@
 use crate::auth::{verify_hmac_sha256, AuthEngine};
 use crate::bridge::BridgeRegistry;
 use crate::crypto;
-use crate::db::Database;
+use crate::db::{zeroize_json_value, Database};
 use crate::ir::{AppProgram, Expr, Route, Stmt};
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
@@ -1165,25 +1165,6 @@ struct ExecCtx<'a> {
     fn_return: Option<Value>,
     call_depth: usize,
     tx_db: Option<Database>,
-}
-
-fn zeroize_json_value(v: &mut Value) {
-    match v {
-        Value::String(s) => s.zeroize(),
-        Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                zeroize_json_value(item);
-            }
-            arr.clear();
-        }
-        Value::Object(map) => {
-            for (_, val) in map.iter_mut() {
-                zeroize_json_value(val);
-            }
-            map.clear();
-        }
-        _ => {}
-    }
 }
 
 impl<'a> Drop for ExecCtx<'a> {

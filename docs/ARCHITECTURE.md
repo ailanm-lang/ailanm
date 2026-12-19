@@ -48,6 +48,6 @@ Before encryption, the compiled payload undergoes an **All-Or-Nothing Transform 
 
 From the persistent DB-wrapped `session_key_v1`, `AuthEngine` derives four domain-separated 256-bit keys via keyed `BLAKE3`:
 - `AILanm::DbRowMac::v1` → `_ailanm_records.row_mac` (fail-closed row integrity)
-- `AILanm::DbRowEnc::v1` → `◈ENC1:` `XChaCha20-Poly1305` full-row encryption (`--encrypt-db`)
+- `AILanm::DbRowEnc::v1` → `◈ENC1:` `XChaCha20-Poly1305` full-row encryption (`_ailanm_records.data`) and `_ailanm_audit.detail` (AAD `ailanm_audit1\0{ts}\0{action}`) when `--encrypt-db` is active
 - `AILanm::AuditChain::v1` → `_ailanm_audit.chain_mac` (tamper-evident audit chain)
 - `AILanm::WsBus::v1` → `◈WS1:` `XChaCha20-Poly1305` PostgreSQL `LISTEN/NOTIFY` multi-node WebSocket bus

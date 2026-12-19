@@ -92,8 +92,8 @@ zone public -> POST "/api/register" {
 | **Source on Server** | Plaintext JS/Py/Go/templates on disk | **Encrypted `◈AIW2` Braille** + per-build Fisher-Yates shuffled opcodes |
 | **Tamper Resistance** | Partial file reads still expose code | **AONT (`BLAKE3`) + `XChaCha20-Poly1305`** (with KDF public-key binding + AEAD AAD) |
 | **AI / CI Secret Exposure** | Needs `.env` / deploy secrets | **Blind-Seal (`ailanm_spk_...`)** — AI & CI never see secret keys |
-| **Runtime Key Hygiene** | Secrets stay in `process.env` | **RAM-only unseal + immediate `0x00` zeroize** before `bind()` |
-| **Database Integrity & Encryption** | Raw SQL edits change roles/prices; dumps expose plaintext | **Keyed `BLAKE3` `row_mac`** (fail-closed, default ON), optional **`--encrypt-db`** (`XChaCha20-Poly1305` full-row), **`_ailanm_audit` hash chain**, and **`◈VAULT1`** (`X25519` offline-only PII) + `⌘4B` blind index |
+| **Runtime Key Hygiene** | Secrets stay in `process.env` | **RAM-only unseal + immediate `0x00` zeroize** before `bind()`, plus **per-request heap zeroization** (`ExecCtx::drop` + `SessionClaims`) and `0o600`/`0o700` runtime file permissions |
+| **Database Integrity & Encryption** | Raw SQL edits change roles/prices; dumps expose plaintext | **Keyed `BLAKE3` `row_mac`** (fail-closed, default ON), optional **`--encrypt-db`** (`XChaCha20-Poly1305` full-row + `_ailanm_audit.detail`), **`_ailanm_audit` hash chain**, and **`◈VAULT1`** (`X25519` offline-only PII) + `⌘4B` blind index |
 | **Transactions & Scale** | Raw SQL transactions + external Redis for WS clusters | **Structured `tx { ... }` (`⌘58`)** with auto-`ROLLBACK` (zero raw SQL) + **encrypted PostgreSQL `LISTEN/NOTIFY` WebSocket bus** (zero Redis) |
 | **Zero-Downtime Updates** | Needs PM2 / Docker / K8s gymnastics | **Built-in `SO_REUSEPORT` + PID handover** (zero `502`, zero logouts) |
 | **Security Defaults** | Opt-in middleware you have to wire | **ON by default:** CSP `nonce`, HSTS, session-bound CSRF, Same-Origin, Argon2id, SSRF pin |
@@ -122,7 +122,7 @@ irm https://raw.githubusercontent.com/ailanm-lang/ailanm/main/install.ps1 | iex
 cargo install --git https://github.com/ailanm-lang/ailanm --locked
 ```
 
-> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.3.0` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
+> **Version Pinning & Pre-Releases:** Set `AILANM_VERSION=v0.3.1` before running `install.sh` or `install.ps1`. Pre-release tags (`v0.x.y-rc.1`) are never installed unless explicitly requested.
 
 </details>
 
